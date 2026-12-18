@@ -6,8 +6,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from emergence.neuron_stats import (ColumnTopTwo, NeuronMoments, mutual_best, row_top_two,  # noqa: E402
-                                    standardize)
+from emergence.neuron_stats import (ColumnTopTwo, NeuronMoments, PairedMoments, mutual_best,  # noqa: E402
+                                    row_top_two, standardize)
 
 
 def _synthetic(seed: int = 0, n_tok: int = 5000):
@@ -79,6 +79,28 @@ def test_streaming_matches_brute_force():
     assert all(p[0] != 12 for p in pairs)
 
 
+def test_paired_moments_match_corrcoef():
+    rng = np.random.default_rng(1)
+    n_tok, n = 4000, 9
+    base = rng.standard_normal((n_tok, n))
+    xs = [base + rng.standard_normal((n_tok, n)) * s for s in (0.1, 0.5, 2.0)]
+    xs = [(x + 50.0).astype(np.float32) for x in xs]  # large mean relative to spread
+    xs[2][:, 4] = 3.0                                    # dead in one set
+    pm = PairedMoments(3, n, "cpu")
+    for idx in np.array_split(np.arange(n_tok), 5):
+        pm.update([torch.from_numpy(x[idx].copy()) for x in xs])
+    stats, corr = pm.finalize()
+    assert pm.pairs == [(0, 1), (0, 2), (1, 2)]
+    for k, (c, c2) in enumerate(pm.pairs):
+        for i in range(n):
+            if c2 == 2 and i == 4:
+                assert corr[k, i] == 0.0 and bool(stats[2]["dead"][4])
+                continue
+            ref = np.corrcoef(xs[c][:, i].astype(np.float64), xs[c2][:, i].astype(np.float64))[0, 1]
+            assert abs(float(corr[k, i]) - ref) < 1e-4, (c, c2, i, float(corr[k, i]), ref)
+
+
 if __name__ == "__main__":
     test_streaming_matches_brute_force()
+    test_paired_moments_match_corrcoef()
     print("ok")

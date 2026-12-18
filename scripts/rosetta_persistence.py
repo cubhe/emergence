@@ -12,7 +12,6 @@ n_tokens. Global neuron index = layer * d_ff + channel.
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import sys
 import time
@@ -22,7 +21,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from emergence.neuron_stats import NeuronMoments  # noqa: E402
+from emergence.neuron_stats import PairedMoments  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rosetta_match import capture, load_model, probe_batches  # noqa: E402
@@ -47,27 +46,12 @@ def main() -> None:
     probe = dict(np.load(args.probe))
     models = [load_model(p, dev) for p in args.checkpoints]
     n = models[0].config.num_hidden_layers * models[0].config.intermediate_size
-    moms = [NeuronMoments(n, dev) for _ in models]
-    pair_index = list(itertools.combinations(range(len(models)), 2))
-    cross = torch.zeros(len(pair_index), n, dtype=torch.float64, device=dev)
-
+    paired = PairedMoments(len(models), n, dev)
     for ids, mask in probe_batches(probe, args.num_tokens, args.batch_size, dev):
-        xs = [capture(m, ids, mask).gather(mask) for m in models]
-        for mom, x in zip(moms, xs):
-            mom.update(x)  # sets each shift on the first batch
-        ds = [x.sub_(mom.shift) for x, mom in zip(xs, moms)]
-        for k, (c, c2) in enumerate(pair_index):
-            cross[k] += (ds[c] * ds[c2]).sum(0).double()
-        del xs, ds
-
-    n_tok = moms[0].n
-    stats = [m.finalize() for m in moms]
-    d_means = [m.s1 / n_tok for m in moms]
-    corr = torch.empty(len(pair_index), n, dtype=torch.float32)
-    for k, (c, c2) in enumerate(pair_index):
-        cov = cross[k] / n_tok - d_means[c] * d_means[c2]
-        r = cov * stats[c]["inv_std"] * stats[c2]["inv_std"]
-        corr[k] = r.float().cpu()
+        paired.update([capture(m, ids, mask).gather(mask) for m in models])
+    n_tok = paired.moments[0].n
+    stats, corr = paired.finalize()
+    pair_index = paired.pairs
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     np.savez(args.out, labels=np.array(args.labels), n_tokens=n_tok,

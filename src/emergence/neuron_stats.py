@@ -89,6 +89,38 @@ class NeuronMoments:
                 "frac_pos": self.n_pos / self.n}
 
 
+class PairedMoments:
+    """Same-index correlation between several aligned activation sets (e.g. checkpoints of one run).
+
+    update(xs) takes a list of C arrays, each (N_tok, n_neurons) float32, holding the same
+    neurons on the same tokens. finalize() returns, for every pair (c, c') with c < c', the
+    per-neuron Pearson correlation between xs[c][:, i] and xs[c'][:, i]: shape (P, n_neurons).
+    Shifted sums are used, as in NeuronMoments. update() modifies xs in place.
+    """
+
+    def __init__(self, n_sets: int, n_neurons: int, device: torch.device | str):
+        self.moments = [NeuronMoments(n_neurons, device) for _ in range(n_sets)]
+        self.pairs = [(c, c2) for c in range(n_sets) for c2 in range(c + 1, n_sets)]
+        self.cross = torch.zeros(len(self.pairs), n_neurons, dtype=torch.float64, device=device)
+
+    def update(self, xs: list[torch.Tensor]) -> None:
+        for mom, x in zip(self.moments, xs):
+            mom.update(x)
+        ds = [x.sub_(mom.shift) for x, mom in zip(xs, self.moments)]
+        for k, (c, c2) in enumerate(self.pairs):
+            self.cross[k] += (ds[c] * ds[c2]).sum(0).double()
+
+    def finalize(self) -> tuple[list[dict[str, torch.Tensor]], torch.Tensor]:
+        n = self.moments[0].n
+        stats = [m.finalize() for m in self.moments]
+        d_means = [m.s1 / n for m in self.moments]
+        corr = torch.empty(len(self.pairs), self.cross.shape[1], dtype=torch.float32)
+        for k, (c, c2) in enumerate(self.pairs):
+            cov = self.cross[k] / n - d_means[c] * d_means[c2]
+            corr[k] = (cov * stats[c]["inv_std"] * stats[c2]["inv_std"]).float().cpu()
+        return stats, corr
+
+
 @dataclass
 class TopTwo:
     """Best and second-best correlation partner for each neuron on one side."""
