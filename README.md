@@ -14,6 +14,7 @@
 1. `docs/PLAN.md`：唯一的计划与进度来源（阶段、实验组、预登记判据、待用户决定的事项、进度记录）。
 2. `docs/proposal_v0.md`：原始提案存档，不修改。
    `docs/background.md`：理论脉络（光场几何涌现、Barlow 2001 的"使隐性冗余显性化"）与本项目的对应。
+   `docs/notion/`：Notion「SMT / 涌现」的导出，含 113 篇相关论文的解读、讨论与笔记（入口 `docs/notion/papers/README.md`，说明见 `docs/notion/EXPORT.md`）。
 3. `docs/reviews/`：独立评审，每次一个文件，按日期命名。
 4. `AGENTS.md`：给 agent 的工作规则。
 
@@ -25,8 +26,9 @@ docs/
   proposal_v0.md     原始提案（存档）
   background.md      理论脉络与先前讨论
   reviews/           评审意见
+  notion/            Notion「SMT / 涌现」导出：papers/（113 篇论文解读，A–G 七组）、discussions/、notes/
 src/emergence/       库代码（neuron_stats.py：激活捕获、流式矩、全对全相关、互为最近邻）
-scripts/             入口脚本与 slurm/ 作业脚本
+scripts/             入口脚本与 slurm/ 作业脚本（export_notion.py：从 Notion 重新导出 docs/notion/）
 tests/               单元测试
 configs/             实验配置（需要时再建）
 ```

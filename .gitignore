@@ -1,3 +1,9 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# Notion export cache / paper PDFs
+docs/.notion_cache.json
+docs/.notion_files.tsv
+*.pdf
+.DS_Store
