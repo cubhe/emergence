@@ -6,7 +6,7 @@
 ## 状态（2026-12-18）
 
 - 只有计划（PLAN.md 草案 v2）与两份独立评审（Claude、Gemini Carbon），没有代码、数据或训练结果。
-- Phase 0a（零训练：在公开的 Pythia / PolyPythias 检查点上追踪 Rosetta Neurons）进行中，见 `docs/PLAN.md` 第 2 节。
+- Phase 0a（零训练：在公开的 Pythia / PolyPythias 检查点上追踪 Rosetta Neurons）第 1 项已完成，结果见 `docs/results/p0a_turnover.md` 与 `docs/PLAN.md` 第 2 节。
 - H100 尚未申请。
 
 ## 先读
@@ -26,6 +26,7 @@ docs/
   proposal_v0.md     原始提案（存档）
   background.md      理论脉络与先前讨论
   reviews/           评审意见
+  results/           由脚本生成的结果表（不手写）
   notion/            Notion「SMT / 涌现」导出：papers/（113 篇论文解读，A–G 七组）、discussions/、notes/
 src/emergence/       库代码（neuron_stats.py：激活捕获、流式矩、全对全相关、互为最近邻）
 scripts/             入口脚本与 slurm/ 作业脚本（export_notion.py：从 Notion 重新导出 docs/notion/）
