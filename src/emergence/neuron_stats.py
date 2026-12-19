@@ -132,7 +132,9 @@ class TopTwo:
 def row_top_two(corr: torch.Tensor) -> TopTwo:
     """Top-2 over columns for each row of corr (rows, cols)."""
     vals, idx = torch.topk(corr, k=2, dim=1)
-    return TopTwo(vals[:, 0].contiguous(), idx[:, 0].contiguous(), vals[:, 1].contiguous())
+    # a dead row (all -inf) has no partner; topk would otherwise report column 0
+    best_idx = torch.where(torch.isfinite(vals[:, 0]), idx[:, 0], torch.full_like(idx[:, 0], -1))
+    return TopTwo(vals[:, 0].contiguous(), best_idx.contiguous(), vals[:, 1].contiguous())
 
 
 class ColumnTopTwo:
@@ -153,7 +155,8 @@ class ColumnTopTwo:
         self.idx = torch.gather(all_idx, 0, pos)
 
     def result(self) -> TopTwo:
-        return TopTwo(self.vals[0].clone(), self.idx[0].clone(), self.vals[1].clone())
+        best_idx = torch.where(torch.isfinite(self.vals[0]), self.idx[0], torch.full_like(self.idx[0], -1))
+        return TopTwo(self.vals[0].clone(), best_idx, self.vals[1].clone())
 
 
 def mutual_best(rows: TopTwo, cols: TopTwo, min_corr: float = 0.0) -> torch.Tensor:
