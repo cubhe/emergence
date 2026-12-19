@@ -4,7 +4,7 @@
 #SBATCH --qos=es_normal
 #SBATCH --gres=gpu:A40:1        # 0b model (38-47M parameters) fits easily; one run per GPU (PLAN section 4)
 #SBATCH --exclude=n0005.es1,n0019.es1,n0020.es1,n0066.es1  # n0005 had uncorrectable ECC errors (2026-12-07); others flagged in earlier projects
-#SBATCH --cpus-per-task=4       # data loading is a memmap gather of 64 chunks per step
+#SBATCH --cpus-per-task=4       # data loading: 16 pread threads that mostly wait on GPFS, plus one prefetch thread
 #SBATCH --mem=32G               # chunk permutation of the 9.85B-token train split (~150 MB) plus checkpoints
 #SBATCH --time=08:00:00         # a full branch (10,681 steps) at <=2 s/step; runs resume from ckpt_latest.pt
 #SBATCH --output=/global/scratch/users/cubhe/emergence/logs/%x_%j.out

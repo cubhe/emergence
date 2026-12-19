@@ -262,6 +262,20 @@ def test_uint16_tokens_roundtrip(tmp_path):
     assert got.max() < 50304
 
 
+def test_parallel_prefetch_reads_equal_serial_reads(tmp_path):
+    a = write_tokens(tmp_path / "a.bin", n=17 * 40 + 5)  # trailing partial chunk is dropped
+    b = write_tokens(tmp_path / "b.bin", n=17 * 23, seed=1)
+    chunks = np.concatenate([a[: 40 * 17].reshape(-1, 17), b.reshape(-1, 17)]).astype(np.int64)
+    serial = T.ChunkData([tmp_path / "a.bin", tmp_path / "b.bin"], ctx=16, batch=3, seed=5, workers=0)
+    fast = T.ChunkData([tmp_path / "a.bin", tmp_path / "b.bin"], ctx=16, batch=3, seed=5, workers=4, ahead=3)
+    assert serial.n_batches == fast.n_batches == 63 // 3
+    for k in [0, 1, 2, 7, 3, 3, 20, 19, 5, 6, 7, 8]:  # in order, repeats, jumps, backwards
+        np.testing.assert_array_equal(fast.get(k).numpy(), serial.get(k).numpy())
+        np.testing.assert_array_equal(serial.get(k).numpy(), chunks[serial.perm[3 * k:3 * k + 3]])
+    with pytest.raises(IndexError):
+        fast.get(21)
+
+
 def test_B_branch_equals_uninterrupted_and_resume_is_bitwise(tmp_path):
     data = tmp_path / "train.bin"
     write_tokens(data)

@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -30,15 +31,23 @@ from .optim import OptimConfig, build_optimizer, clip_grad_weighted, set_lr
 
 
 class ChunkData:
-    """Deterministic batches of (ctx + 1)-token chunks from uint16 token files."""
+    """Deterministic batches of (ctx + 1)-token chunks from uint16 token files.
 
-    def __init__(self, files: list[Path], ctx: int, batch: int, seed: int):
-        self.maps = [np.memmap(f, dtype=np.uint16, mode="r") for f in files]
-        counts = [len(m) // (ctx + 1) for m in self.maps]
+    Batch k is a function of (files, ctx, batch, seed, k) only. Rows are read with os.pread on a thread
+    pool (pread releases the GIL; random 2 KB reads from GPFS are latency-bound, ~1.5 s per 64-row batch
+    when done one at a time), and the next `ahead` batches are read in the background. workers=0 reads
+    serially in the calling thread."""
+
+    def __init__(self, files: list[Path], ctx: int, batch: int, seed: int, workers: int = 16, ahead: int = 2):
+        self.fds = [os.open(f, os.O_RDONLY) for f in files]
+        counts = [os.fstat(fd).st_size // 2 // (ctx + 1) for fd in self.fds]
         self.file_of = np.repeat(np.arange(len(files), dtype=np.int32), counts)
         self.local = np.concatenate([np.arange(c, dtype=np.int64) for c in counts])
         self.perm = np.random.default_rng(seed).permutation(len(self.local))
         self.ctx, self.batch = ctx, batch
+        self.rows = ThreadPoolExecutor(workers) if workers > 0 else None
+        self.prefetch = ThreadPoolExecutor(1) if workers > 0 and ahead > 0 else None
+        self.ahead, self.pending = ahead, {}
 
     @property
     def n_batches(self) -> int:
@@ -48,10 +57,28 @@ class ChunkData:
         """(batch, ctx + 1) int64 tokens of batch k."""
         if k >= self.n_batches:
             raise IndexError(f"batch {k} beyond the single pass ({self.n_batches} batches)")
+        fut = self.pending.pop(k, None)
+        out = fut.result() if fut is not None else self._read(k)
+        if self.prefetch is not None:
+            want = range(k + 1, min(k + 1 + self.ahead, self.n_batches))
+            for j in [j for j in self.pending if j not in want]:
+                self.pending.pop(j).cancel()
+            for j in want:
+                if j not in self.pending:
+                    self.pending[j] = self.prefetch.submit(self._read, j)
+        return torch.from_numpy(out)
+
+    def _row(self, i: int) -> np.ndarray:
+        nbytes = 2 * (self.ctx + 1)
+        buf = os.pread(self.fds[self.file_of[i]], nbytes, int(self.local[i]) * nbytes)
+        if len(buf) != nbytes:
+            raise IOError(f"short read of chunk {i}: {len(buf)} of {nbytes} bytes")
+        return np.frombuffer(buf, dtype=np.uint16)
+
+    def _read(self, k: int) -> np.ndarray:
         ids = self.perm[k * self.batch:(k + 1) * self.batch]
-        n = self.ctx + 1
-        rows = [self.maps[self.file_of[i]][self.local[i] * n:(self.local[i] + 1) * n] for i in ids]
-        return torch.from_numpy(np.stack(rows).astype(np.int64))
+        rows = list(self.rows.map(self._row, ids)) if self.rows is not None else [self._row(i) for i in ids]
+        return np.stack(rows).astype(np.int64)
 
 
 def token_files(path: Path) -> list[Path]:
