@@ -51,6 +51,43 @@ def test_ridge_from_moments_matches_numpy():
     np.testing.assert_allclose(rho2[2].item(), np.corrcoef(X[e, kbest], Y[e, 2])[0, 1] ** 2, atol=2e-4)
 
 
+def test_indefinite_R_is_projected_for_positive_lambda():
+    rng = np.random.default_rng(7)
+    n, p = 6000, 6
+    X = rng.standard_normal((n, p))
+    X[:, 3] = X[:, 0] + X[:, 1]                      # exactly collinear: R has a zero eigenvalue
+    Y = X[:, :3] @ np.array([[1.0, 0.0], [0.5, 1.0], [-1.0, 2.0]]) + rng.standard_normal((n, 2))
+    f, e = np.arange(n) < n // 2, np.arange(n) >= n // 2
+    def mom(Xs, Ys):
+        mx, my = Xs.mean(0), Ys.mean(0)
+        c = lambda a, b: (a - a.mean(0)).T @ (b - b.mean(0)) / len(a)
+        return {k: torch.from_numpy(np.asarray(v)) for k, v in
+                {"n": float(len(Xs)), "mx": mx, "my": my, "cxx": c(Xs, Xs), "cxy": c(Xs, Ys), "vy": Ys.var(0)}.items()}
+    fit, ev = mom(X[f], Y[f]), mom(X[e], Y[e])
+    null = np.array([1.0, 1.0, 0, -1.0, 0, 0]) / np.sqrt(3)
+    fit["cxx"] = fit["cxx"] - torch.from_numpy(1e-4 * np.outer(null, null))   # rounding-like negative eigenvalue
+    lams = [1e-6, 1e-2, 1.0]
+    res = ridge_r2(fit, ev, lams, torch.tensor([3, -1]))
+    assert res["min_eig"] < 0 and 1e-6 in res["psd_projected"] and 1.0 not in res["psd_projected"]
+    cxx, cxy = fit["cxx"].numpy(), fit["cxy"].numpy()
+    sd = np.sqrt(np.diag(cxx))
+    R, r = cxx / np.outer(sd, sd), cxy / sd[:, None]
+    ev_, V = np.linalg.eigh(R)
+    for li, lam in enumerate(lams):
+        Rl = (V * np.clip(ev_, 0, None)) @ V.T if lam in res["psd_projected"] else R
+        A = Rl + lam * np.eye(p)
+        for j, drop in ((0, 3), (1, None)):
+            for key, dr in (("r2", None), ("r2_excl", drop)):
+                keep = np.ones(p, bool)
+                if dr is not None:
+                    keep[dr] = False
+                w = np.zeros(p)
+                w[keep] = np.linalg.solve(A[np.ix_(keep, keep)], r[keep, j])
+                pred = fit["my"].numpy()[j] + (X[e] - fit["mx"].numpy()) @ (w / sd)
+                ref = 1 - np.mean((Y[e, j] - pred) ** 2) / Y[e, j].var()
+                np.testing.assert_allclose(res[key][li, j].item(), ref, atol=1e-8)
+
+
 def test_dead_feature_is_dropped():
     rng = np.random.default_rng(3)
     n, p = 6000, 6

@@ -81,6 +81,9 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
     Features are standardised with the fit set's std; dead features (std < 1e-12) are dropped.
     lambda = 0 is ordinary least squares via a Cholesky inverse of the live features' correlation
     matrix; if that matrix is singular the pseudo-inverse is used and singular_lambda0 is set.
+    For lambda > 0, if R + lambda I is not positive definite (float32 partial sums of the moments can leave
+    R with eigenvalues slightly below 0), R is first projected onto the positive semidefinite cone
+    (eigenvalues clamped at 0); psd_projected lists those lambdas and min_eig gives R's smallest eigenvalue.
     """
     sd = fit["cxx"].diagonal().clamp_min(0).sqrt()
     live = sd > 1e-12
@@ -110,7 +113,9 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
         mse = eyy - 2 * (u * ezy).sum(0) + (u * (ezz @ u)).sum(0)
         return 1 - mse / vy_ev
 
-    out = {"r2": torch.empty(len(lambdas), q, dtype=R.dtype, device=R.device), "singular_lambda0": False}
+    out = {"r2": torch.empty(len(lambdas), q, dtype=R.dtype, device=R.device), "singular_lambda0": False,
+           "psd_projected": [], "min_eig": None}
+    eig = None
     if exclude is not None:
         out["r2_excl"] = torch.empty_like(out["r2"])
     for li, lam in enumerate(lambdas):
@@ -118,9 +123,13 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
         L, info = torch.linalg.cholesky_ex(A)
         if int(info) == 0:
             A_inv = torch.cholesky_inverse(L)
+        elif lam > 0:
+            if eig is None:
+                eig = torch.linalg.eigh(R_l)
+                out["min_eig"] = float(eig.eigenvalues.min())
+            A_inv = (eig.eigenvectors / (eig.eigenvalues.clamp_min(0) + lam)) @ eig.eigenvectors.T
+            out["psd_projected"].append(lam)
         else:
-            if lam > 0:
-                raise RuntimeError(f"R + {lam} I is not positive definite")
             A_inv = torch.linalg.pinv(A, hermitian=True)
             out["singular_lambda0"] = True
         w = A_inv @ r_l                                                   # (p_live, q), standardised space

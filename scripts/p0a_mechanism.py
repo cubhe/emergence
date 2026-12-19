@@ -156,7 +156,7 @@ def run_ridge(args, probe: dict, dev: torch.device) -> None:
         # float64: neighbouring lambdas can differ by less than float32 resolution (lambda choice, boundary share)
         res = {k: np.full(shape, np.nan) for k in ("inner_r2", "inner_r2_excl", "outer_r2", "outer_r2_excl")}
         res |= {k: np.full((2, n_layers * d_ff), np.nan) for k in ("rho2", "rho2_excl")}
-        singular = []
+        singular, projected = [], []      # projected rows: layer, split, fit (0, 1 inner; 2 outer), lambda, min_eig
         n_fold = None
         for layer, fm in enumerate(fms):
             sl = slice(layer * d_ff, (layer + 1) * d_ff)
@@ -172,10 +172,13 @@ def run_ridge(args, probe: dict, dev: torch.device) -> None:
                 res["rho2_excl"][s, sl] = outer["rho2_excl"].cpu().numpy()
                 if any(x["singular_lambda0"] for x in inner + [outer]):
                     singular.append([layer, s])
+                for part, x in enumerate(inner + [outer]):
+                    projected += [[layer, s, part, lam, x["min_eig"]] for lam in x["psd_projected"]]
             fms[layer] = None    # free host memory of finished layers
             print(f"{path.name} layer {layer} solved at {time.time() - t0:.0f} s", flush=True)
         np.savez(out_file, **res, lambdas=np.array(lambdas), n_tokens_per_fold=n_fold,
-                 splits=np.array(SPLITS), singular_lambda0=np.array(singular, dtype=np.int64).reshape(-1, 2))
+                 splits=np.array(SPLITS), singular_lambda0=np.array(singular, dtype=np.int64).reshape(-1, 2),
+                 psd_projected=np.array(projected, dtype=np.float64).reshape(-1, 5))
         print(json.dumps({"target": str(args.model_target), "features": str(path),
                           "seconds_pass": round(t_pass, 1), "seconds_total": round(time.time() - t0, 1)}),
               flush=True)
