@@ -114,13 +114,14 @@ def main() -> None:
             repartnered = ~kept & in_t
             dropped = ~in_t
             one_sided = ~kept & ((m[t]["a_best_idx"][a] == b) | (m[t]["b_best_idx"][b] == a))
-            rho_pair = 0.5 * (rho_a[(s, t)][a].astype(np.float64) + rho_b[(s, t)][b].astype(np.float64))
+            # a-side self-correlation, the same quantity as the all-neurons column (PLAN v2.4 item 1d)
+            rho_side_a = rho_a[(s, t)][a].astype(np.float64)
             cats = {"kept": kept, "repartnered": repartnered, "dropped": dropped}
             report["fate"].append({
                 "s": s, "t": t, "n_s": len(pairs[s]),
                 **{f"n_{k}": int(v.sum()) for k, v in cats.items()},
                 "n_one_sided_not_kept": int(one_sided.sum()),
-                **{f"rho_q_{k}": quartiles(rho_pair[v]) for k, v in cats.items()},
+                **{f"rho_q_{k}": quartiles(rho_side_a[v]) for k, v in cats.items()},
                 "rho_q_all_neurons_a": quartiles(rho_a[(s, t)].astype(np.float64)),
                 "rho_q_all_neurons_b": quartiles(rho_b[(s, t)].astype(np.float64)),
             })
@@ -169,7 +170,7 @@ def render_markdown(r: dict) -> str:
     lines += ["", "**Fate at t of the pairs found at s.** kept: the same (a, b) is a pair at t; repartnered: a or b "
               "is in a different pair at t; dropped: neither is a Rosetta neuron at t. One-sided: not kept, but at t "
               "one of the two is still the other's best match. rho: correlation of each neuron with itself between "
-              "s and t, averaged over a and b; the last column gives rho over all neurons of model a.", "",
+              "s and t, of the pair's neuron in model a; the last column gives the same rho over all neurons of model a.", "",
               "| s → t | n_s | kept | repartnered | dropped | one-sided | rho kept | rho repartnered | rho dropped | rho all neurons (a) |",
               "|---|---:|---:|---:|---:|---:|---|---|---|---|"]
     for x in r["fate"]:

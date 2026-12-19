@@ -1,0 +1,228 @@
+"""Training loop for Phase 0b (PLAN v2.4, steps 2b-2c): trunk, growth branches, exact resume.
+
+Run as  PYTHONPATH=src python -m emergence.train --out RUN_DIR [options]
+
+Data: uint16 token files (scripts/prepare_fineweb_edu.py, train split). Every file is cut into
+consecutive non-overlapping chunks of ctx + 1 tokens; one permutation of all chunks (seeded by
+--data-seed) fixes the order, and batch k holds chunks perm[k*B:(k+1)*B]. The data cursor is therefore
+the step count: a run resumed at step t, and every branch started from a trunk checkpoint at step t,
+reads the same batches t, t+1, ... (single pass, no repetition).
+
+Checkpoints: <out>/ckpt_latest.pt (rolling, every --ckpt-every steps and at exit) and
+<out>/step{t:06d}.pt for --save-steps. A run whose ckpt_latest.pt exists resumes from it. Otherwise
+--init-from loads a checkpoint (e.g. the trunk at the growth step), applies --grow, saves
+<out>/grown_step{t:06d}.pt, and trains on. Precision: bf16 autocast on CUDA, fp32 weights and optimizer.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .grow import expand, split
+from .model import ModelConfig, Transformer
+from .optim import OptimConfig, build_optimizer, clip_grad_weighted, set_lr
+
+
+class ChunkData:
+    """Deterministic batches of (ctx + 1)-token chunks from uint16 token files."""
+
+    def __init__(self, files: list[Path], ctx: int, batch: int, seed: int):
+        self.maps = [np.memmap(f, dtype=np.uint16, mode="r") for f in files]
+        counts = [len(m) // (ctx + 1) for m in self.maps]
+        self.file_of = np.repeat(np.arange(len(files), dtype=np.int32), counts)
+        self.local = np.concatenate([np.arange(c, dtype=np.int64) for c in counts])
+        self.perm = np.random.default_rng(seed).permutation(len(self.local))
+        self.ctx, self.batch = ctx, batch
+
+    @property
+    def n_batches(self) -> int:
+        return len(self.perm) // self.batch
+
+    def get(self, k: int) -> torch.Tensor:
+        """(batch, ctx + 1) int64 tokens of batch k."""
+        if k >= self.n_batches:
+            raise IndexError(f"batch {k} beyond the single pass ({self.n_batches} batches)")
+        ids = self.perm[k * self.batch:(k + 1) * self.batch]
+        n = self.ctx + 1
+        rows = [self.maps[self.file_of[i]][self.local[i] * n:(self.local[i] + 1) * n] for i in ids]
+        return torch.from_numpy(np.stack(rows).astype(np.int64))
+
+
+def token_files(path: Path) -> list[Path]:
+    files = sorted(path.glob("*.bin")) if path.is_dir() else [path]
+    if not files:
+        raise SystemExit(f"no .bin files in {path}")
+    return files
+
+
+def save(path: Path, model, opt, step: int, oc: OptimConfig, args_dict: dict, extra: dict | None = None) -> None:
+    tmp = path.with_suffix(".tmp")
+    torch.save({"model": model.state_dict(), "model_cfg": model.cfg.to_dict(), "opt": opt.state_dict(),
+                "step": step, "optim_cfg": oc.to_dict(), "args": args_dict, "extra": extra or {},
+                "rng_cpu": torch.get_rng_state(),
+                "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}, tmp)
+    os.replace(tmp, path)
+
+
+def load(path: Path, device: torch.device) -> tuple[Transformer, torch.optim.AdamW, int, OptimConfig, dict]:
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    cfg = ModelConfig(**ck["model_cfg"])
+    oc = OptimConfig(**ck["optim_cfg"])
+    model = Transformer(cfg).to(device)
+    model.load_state_dict(ck["model"])
+    opt = build_optimizer(model, oc)
+    opt.load_state_dict(ck["opt"])          # restores group settings (lr_mult, eps, ...) and moments
+    torch.set_rng_state(ck["rng_cpu"])
+    if ck["rng_cuda"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(ck["rng_cuda"])
+    return model, opt, ck["step"], oc, ck
+
+
+def train_steps(model, opt, oc: OptimConfig, data: ChunkData, start: int, stop: int, device: torch.device,
+                on_step=None) -> int:
+    """Train steps start..stop-1; on_step(step_done, metrics) is called after each update."""
+    use_amp = device.type == "cuda"
+    model.train()
+    for step in range(start, stop):
+        lr = set_lr(opt, step, oc)
+        tok = data.get(step).to(device, non_blocking=True)
+        x, y = tok[:, :-1], tok[:, 1:]
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
+            _, loss = model(x, y)
+        loss.backward()
+        gnorm = clip_grad_weighted(opt, oc.clip) if oc.clip > 0 else float("nan")
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        if on_step is not None:
+            on_step(step + 1, {"loss": float(loss), "lr": lr, "grad_norm": gnorm})
+    return stop
+
+
+@torch.no_grad()
+def evaluate(model, data: ChunkData, n_batches: int, device: torch.device) -> float:
+    use_amp = device.type == "cuda"
+    model.eval()
+    tot = 0.0
+    for k in range(n_batches):
+        tok = data.get(k).to(device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
+            _, loss = model(tok[:, :-1], tok[:, 1:])
+        tot += float(loss)
+    model.train()
+    return tot / n_batches
+
+
+def apply_growth(args, model, opt, oc: OptimConfig, step: int):
+    layers = list(range(model.cfg.n_layers))
+    if args.grow == "split":
+        return split(model, opt, oc, layers, eps_rel=args.split_eps, noise_seed=args.noise_seed,
+                     mode=args.split_mode, delta_rel=args.split_delta, reset_moments=args.reset_moments)
+    if args.grow == "expand":
+        n_new = model.blocks[0].ffn.width
+        warm = max(1, round(args.new_warmup_frac * (oc.total_steps - step)))
+        return expand(model, opt, oc, layers, n_new=n_new, seed=args.noise_seed, step=step, warmup_len=warm,
+                      mup_old=not args.expand_keep_old_lr)
+    return opt
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--train-data", type=Path, required=True, help="directory of train .bin files (or one file)")
+    ap.add_argument("--eval-data", type=Path, default=None)
+    ap.add_argument("--eval-batches", type=int, default=16)
+    ap.add_argument("--eval-every", type=int, default=500)
+    ap.add_argument("--init-seed", type=int, default=0)
+    ap.add_argument("--data-seed", type=int, default=0)
+    ap.add_argument("--stop-step", type=int, default=None, help="exit after this many total steps (default: all)")
+    ap.add_argument("--save-steps", type=int, nargs="*", default=[])
+    ap.add_argument("--ckpt-every", type=int, default=500)
+    ap.add_argument("--log-every", type=int, default=10)
+    # model
+    ap.add_argument("--vocab-size", type=int, default=50304)
+    ap.add_argument("--d-model", type=int, default=512)
+    ap.add_argument("--n-layers", type=int, default=4)
+    ap.add_argument("--n-heads", type=int, default=8)
+    ap.add_argument("--d-ff", type=int, default=2048)
+    ap.add_argument("--width-mult", type=float, default=1.0, help="m of the FFN relative to the base width (group C: 2)")
+    ap.add_argument("--ctx", type=int, default=1024)
+    ap.add_argument("--batch", type=int, default=64)
+    # optimizer
+    for k, v in OptimConfig().to_dict().items():
+        ap.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
+    # growth
+    ap.add_argument("--init-from", type=Path, default=None)
+    ap.add_argument("--grow", choices=("none", "split", "expand"), default="none")
+    ap.add_argument("--split-eps", type=float, default=0.05)
+    ap.add_argument("--split-mode", choices=("perp", "parallel"), default="perp")
+    ap.add_argument("--split-delta", type=float, default=0.0)
+    ap.add_argument("--reset-moments", action="store_true")
+    ap.add_argument("--noise-seed", type=int, default=1)
+    ap.add_argument("--new-warmup-frac", type=float, default=0.01)
+    ap.add_argument("--expand-keep-old-lr", action="store_true", help="group E': old columns keep eta, lambda")
+    ap.add_argument("--deterministic", action="store_true")
+    ap.add_argument("--device", default=None, help="default: cuda if available")
+    args = ap.parse_args(argv)
+
+    if args.deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.use_deterministic_algorithms(True)
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    args.out.mkdir(parents=True, exist_ok=True)
+    args_dict = {k: str(v) for k, v in vars(args).items()}
+    latest = args.out / "ckpt_latest.pt"
+
+    if latest.exists():
+        model, opt, step, oc, _ = load(latest, device)
+        print(f"resumed {latest} at step {step}", flush=True)
+    elif args.init_from is not None:
+        model, opt, step, oc, _ = load(args.init_from, device)
+        opt = apply_growth(args, model, opt, oc, step)
+        save(args.out / f"grown_step{step:06d}.pt", model, opt, step, oc, args_dict)
+        save(latest, model, opt, step, oc, args_dict)
+        print(f"branch from {args.init_from} at step {step}, grow={args.grow}", flush=True)
+    else:
+        oc = OptimConfig(**{k: getattr(args, k) for k in OptimConfig().to_dict()})
+        cfg = ModelConfig(vocab_size=args.vocab_size, d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads, d_ff=args.d_ff,
+                          ctx=args.ctx)
+        model = Transformer(cfg)
+        model.init_weights(torch.Generator().manual_seed(args.init_seed))
+        model.to(device)
+        opt = build_optimizer(model, oc, width_mult=args.width_mult)
+        step = 0
+        save(latest, model, opt, step, oc, args_dict)
+
+    data = ChunkData(token_files(args.train_data), model.cfg.ctx, args.batch, args.data_seed)
+    eval_data = ChunkData(token_files(args.eval_data), model.cfg.ctx, args.batch, 0) if args.eval_data else None
+    stop = min(args.stop_step or oc.total_steps, oc.total_steps)
+    log = open(args.out / "log.jsonl", "a")
+    t0, last = time.time(), [time.time()]
+    save_steps = set(args.save_steps)
+
+    def on_step(s: int, met: dict) -> None:
+        if s % args.log_every == 0:
+            now = time.time()
+            rec = {"step": s, **met, "sec_per_step": (now - last[0]) / args.log_every}
+            last[0] = now
+            if eval_data is not None and s % args.eval_every == 0:
+                rec["eval_loss"] = evaluate(model, eval_data, args.eval_batches, device)
+            log.write(json.dumps(rec) + "\n")
+            log.flush()
+        if s in save_steps:
+            save(args.out / f"step{s:06d}.pt", model, opt, s, oc, args_dict)
+        if s % args.ckpt_every == 0 or s == stop:
+            save(latest, model, opt, s, oc, args_dict)
+
+    train_steps(model, opt, oc, data, step, stop, device, on_step)
+    log.close()
+    print(json.dumps({"stopped_at": stop, "seconds": round(time.time() - t0, 1)}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
