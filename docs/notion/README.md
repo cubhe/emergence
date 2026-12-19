@@ -18,4 +18,4 @@
 - 📄 [涌现相关论文 113 篇｜解读与中英对照](papers/README.md)
 - 📄 [📚 从预测到抽象｜24 篇双语导读与 9 篇延伸阅读](notes/从预测到抽象-24篇双语导读/README.md)
 - 📄 [Murillo Vargas 2026｜How Language-Like is the Language of Thought?｜思想语言有多像语言？](notes/Murillo-Vargas-2026-How-Language-Like-is-the-Language-of-Thought-思想语言有多像语言.md)
-- 📄 [尝试 01｜从激活响应追踪表征的涌现与重组 · Rosetta Neurons](notes/尝试-01-从激活响应追踪表征的涌现与重组-Rosetta-Neurons.md)
+- 📄 [尝试 01｜从激活响应追踪表征的涌现与重组 · Rosetta Neurons](notes/尝试01-Rosetta-Neurons/README.md)

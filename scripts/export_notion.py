@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Export a Notion page tree to Markdown via the REST API.
 
-Usage: export_notion.py <root_page_id> <out_dir> [--refresh]
+Usage: export_notion.py <root_page_id> <out_dir>
 Crawls child pages recursively, caches raw blocks to <out_dir>/../.notion_cache.json,
 writes one .md per page (page with sub-pages -> folder/README.md).
 Binary files (pdf/image/file) are NOT downloaded; they are listed as placeholders.
@@ -114,6 +114,7 @@ LAYOUT = {
     '43951f3253a981549b3bfdc7bbd01572': 'discussions/讨论02-光场几何与3DGS',
     '43951f3253a9818c9f02c56ef40fefcf': 'discussions/From-Redundancy-to-Emergence.md',
     '43851f3253a981c1985ddc3755f317d4': 'notes/从预测到抽象-24篇双语导读',
+    '43a51f3253a98193aeebed419972a968': 'notes/尝试01-Rosetta-Neurons',
 }
 ROOT_OUT = None
 
@@ -182,6 +183,9 @@ def rt(arr, cur):
                 if a.get('strikethrough'): core = f'~~{core}~~'
                 txt = txt[:lead] + core + (txt[len(txt) - trail:] if trail else '')
         href = t.get('href')
+        if href and NOTION_HOSTED.search(href):
+            txt = f'{txt}（Notion 附件 `{hosted_name(href)}`，未随仓库导出）'
+            href = None
         if href:
             m = re.search(r'notion\.(?:so|com)/(?:.*?[-/])?([0-9a-f]{32})', href)
             if m and m.group(1) in paths:
@@ -189,6 +193,13 @@ def rt(arr, cur):
             txt = f'[{txt}]({href})'
         s += txt
     return s
+
+
+NOTION_HOSTED = re.compile(r'X-Amz-|prod-files-secure|secure\.notion-static|file\.notion\.so|s3[.-][a-z0-9-]*\.amazonaws\.com')
+
+
+def hosted_name(url):
+    return urllib.request.unquote(os.path.basename(url.split('?')[0])) or 'file'
 
 
 def file_name(obj):
@@ -265,7 +276,7 @@ def render(bs, cur, ind=0):
         elif t in ('image', 'pdf', 'file', 'video', 'audio'):
             name, kind, url = file_name(d)
             cap = rt(d.get('caption'), cur)
-            if kind == 'external':
+            if kind == 'external' and not NOTION_HOSTED.search(url):
                 out.append(f'{pad}{"!" if t == "image" else ""}[{cap or name}]({url})')
             else:
                 files_seen.append((paths[cur], t, name))
@@ -274,7 +285,12 @@ def render(bs, cur, ind=0):
         elif t in ('bookmark', 'embed', 'link_preview'):
             url = d.get('url', '')
             cap = rt(d.get('caption'), cur)
-            out.append(f'{pad}[{cap or url}]({url})'); out.append('')
+            if NOTION_HOSTED.search(url):
+                files_seen.append((paths[cur], t, hosted_name(url)))
+                out.append(f'{pad}> 📎 *{t}: `{hosted_name(url)}`*' + (f' — {cap}' if cap else '') + ' （Notion 附件，未随仓库导出）')
+            else:
+                out.append(f'{pad}[{cap or url}]({url})')
+            out.append('')
         elif t == 'table':
             rows = kids
             for i, r in enumerate(rows):
