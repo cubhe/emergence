@@ -4,6 +4,8 @@
   lr      three 1,000-step runs of the trunk setting (seed 0) at the registered peak learning rates
   trunk   the trunk of one seed: steps 0-4,578 (0.3B tokens), checkpoint at the growth step
   branch  the 12 branches of one seed from its trunk checkpoint (afterok dependency on --after)
+  divergence  copy-pair statistics (scripts/p0b_divergence.py) of every saved checkpoint of the split
+          branches of one seed on both probes (afterany dependency on the comma-separated job ids in --after)
 Seeds: init seed s, data seed 100 + s, split-noise seed 1000 + s (center) and 2000 + s (center replicate).
 --dry-run prints the sbatch commands only.
 """
@@ -23,6 +25,9 @@ ANALYSIS_STEPS = [GROW + round(t / TOKENS_PER_STEP) for t in ANALYSIS_TOKENS]
 ANALYSIS_STEPS[-1] = TOTAL
 DECAY_START = TOTAL - round(0.2 * TOTAL)        # 12,207 (+0.5B): separates stable-phase divergence from the decay
 SAVE_STEPS = sorted(set(ANALYSIS_STEPS + [DECAY_START]))
+EPS0_SHORT_STOP = GROW + round(0.05e9 / TOKENS_PER_STEP)
+PROBES = [S / "data/fineweb_edu_neox/probe_fineweb_edu_10M.npz", S / "data/probe_pile_val_10M.npz"]
+NOT_SPLIT = ("B", "E", "E_prime")
 
 
 def common(seed: int, lr: float) -> list[str]:
@@ -47,15 +52,16 @@ def branches(seed: int) -> dict[str, list[str]]:
         "B": ["--grow", "none"],
         "E": ["--grow", "expand", "--noise-seed", c],
         "E_prime": ["--grow", "expand", "--noise-seed", c, "--expand-keep-old-lr"],
-        "eps0_short": sp + ["--split-eps", "0", "--noise-seed", c, "--stop-step", str(GROW + round(0.05e9 / TOKENS_PER_STEP))],
+        "eps0_short": sp + ["--split-eps", "0", "--noise-seed", c, "--stop-step", str(EPS0_SHORT_STOP)],
     }
 
 
-def sbatch(name: str, args: list[str], dry: bool, after: str | None = None) -> str:
-    cmd = ["sbatch", "--parsable", f"--job-name=emg_p0b_{name}", f"--export=ALL,ARGS={' '.join(args)}"]
+def sbatch(name: str, args: list[str], dry: bool, after: str | None = None, wrapper: str = "p0b_train.sh",
+           var: str = "ARGS", dep: str = "afterok") -> str:
+    cmd = ["sbatch", "--parsable", f"--job-name=emg_p0b_{name}", f"--export=ALL,{var}={' '.join(args)}"]
     if after:
-        cmd.append(f"--dependency=afterok:{after}")
-    cmd.append(str(REPO / "scripts/slurm/p0b_train.sh"))
+        cmd.append(f"--dependency={dep}:{after.replace(',', ':')}")
+    cmd.append(str(REPO / "scripts/slurm" / wrapper))
     if dry:
         print(" ".join(cmd))
         return "DRY"
@@ -66,7 +72,7 @@ def sbatch(name: str, args: list[str], dry: bool, after: str | None = None) -> s
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=("lr", "trunk", "branch"))
+    ap.add_argument("what", choices=("lr", "trunk", "branch", "divergence"))
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--lr", type=float, default=None, help="peak learning rate chosen by the lr runs")
     ap.add_argument("--after", default=None, help="job id the branches depend on (the trunk)")
@@ -77,9 +83,20 @@ def main() -> None:
         for lr in (5e-4, 1e-3, 2e-3):
             sbatch(f"lr{lr:g}", common(0, lr) + ["--out", str(root / f"lr_select/lr{lr:g}"), "--stop-step", "1000"], a.dry_run)
         return
+    tag = f"seed{a.seed}"
+    if a.what == "divergence":
+        ckpts = []
+        for name in branches(a.seed):          # center and center_rep first: they decide V1 / V2
+            if name in NOT_SPLIT:
+                continue
+            steps = [s for s in SAVE_STEPS if name != "eps0_short" or s <= EPS0_SHORT_STOP]
+            ckpts += [str(root / tag / name / f"step{s:06d}.pt") for s in steps]
+        args = ["scripts/p0b_divergence.py", "--ckpts", *ckpts, "--probes", *map(str, PROBES),
+                "--out", str(root / tag / "divergence")]
+        sbatch(f"div_{tag}", args, a.dry_run, after=a.after, wrapper="p0a_one.sh", var="CMD", dep="afterany")
+        return
     if a.lr is None:
         raise SystemExit("--lr is required for trunk and branch runs")
-    tag = f"seed{a.seed}"
     if a.what == "trunk":
         sbatch(f"trunk_{tag}", common(a.seed, a.lr) + ["--out", str(root / tag / "trunk"), "--stop-step", str(GROW),
                                                         "--save-steps", str(GROW)], a.dry_run)
