@@ -4,13 +4,15 @@ One parameter group per parameter, keyed by its name, so that growth (src/emerge
 change the settings of single tensors. Custom keys stored in each group (and so in checkpoints):
   name         parameter name
   lr_mult      multiplier of the peak learning rate (1/m for FFN down-projections of an m-times-wide layer)
-  clip_weight  weight of this group's squared gradient norm in the clipping norm (m for FFN up-projection
-               weights and biases, 1/m for down-projection weights, 1 otherwise)
+  clip_weight  weight of this group's squared gradient norm in the clipping norm: m for the up-projection
+               weights and biases of blocks made by splitting (group A), 1/m for their down-projections,
+               1 for every other tensor (including group E/E' and models trained wide from scratch)
   warmup_start, warmup_len   per-group linear ramp of the learning rate from warmup_start (new neurons)
 Width rule (PLAN v2.4, 2b): an FFN m times the base width uses learning rate eta/m and weight decay
 m*lambda on its down-projection, so the effective decay eta*lambda is unchanged; up-projections are not
 scaled. The clipping norm sum_g clip_weight_g |grad_g|^2 equals the plain norm of the base-width model
-for a function-preserving split (each copy's up-gradient is halved, each down-gradient is duplicated).
+for a function-preserving split (each copy's up-gradient is halved, each down-gradient is duplicated);
+unsplit tensors keep their gradient scale and so weight 1.
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ class OptimConfig:
     eps: float = 1e-8
     clip: float = 1.0
     warmup_steps: int = 300
-    decay_frac: float = 0.2      # warmup-stable-decay: linear decay to 0 over the last decay_frac of total steps
+    decay_frac: float = 0.2      # warmup-stable-decay: linear decay over the last decay_frac of total steps, 0 at the last step
     total_steps: int = 15259
 
     def to_dict(self) -> dict:
@@ -53,10 +55,8 @@ def default_group(name: str, oc: OptimConfig, m: float = 1.0) -> dict:
          "warmup_start": 0, "warmup_len": 0}
     if r == "vector" or r == "ffn_up_b":
         g["weight_decay"] = 0.0
-    if r in ("ffn_up_w", "ffn_up_b"):
-        g["clip_weight"] = m
     if r == "ffn_down_w":
-        g |= {"lr_mult": 1.0 / m, "weight_decay": m * oc.weight_decay, "clip_weight": 1.0 / m}
+        g |= {"lr_mult": 1.0 / m, "weight_decay": m * oc.weight_decay}
     return g
 
 
@@ -81,7 +81,7 @@ def schedule(step: int, oc: OptimConfig) -> float:
         return (step + 1) / oc.warmup_steps
     decay_start = oc.total_steps - round(oc.decay_frac * oc.total_steps)
     if step >= decay_start:
-        return max(0.0, (oc.total_steps - step) / (oc.total_steps - decay_start))
+        return max(0.0, (oc.total_steps - 1 - step) / max(1, oc.total_steps - 1 - decay_start))
     return 1.0
 
 
@@ -95,20 +95,24 @@ def set_lr(opt: torch.optim.Optimizer, step: int, oc: OptimConfig) -> float:
     return oc.lr * s
 
 
-def clip_grad_weighted(opt: torch.optim.Optimizer, max_norm: float) -> float:
-    """Scale all gradients by min(1, max_norm / (norm + 1e-6)), norm^2 = sum_g clip_weight_g |grad_g|^2."""
-    sq = None
+def clip_grad_weighted(opt: torch.optim.Optimizer, max_norm: float) -> tuple[float, float]:
+    """Scale all gradients by min(1, max_norm / (norm + 1e-6)), norm^2 = sum_g clip_weight_g |grad_g|^2.
+
+    Returns (weighted norm, plain norm), both before clipping.
+    """
+    sq = plain = None
     for g in opt.param_groups:
         for p in g["params"]:
             if p.grad is not None:
-                t = g["clip_weight"] * p.grad.float().square().sum()
-                sq = t if sq is None else sq + t
+                t = p.grad.float().square().sum()
+                sq = g["clip_weight"] * t if sq is None else sq + g["clip_weight"] * t
+                plain = t if plain is None else plain + t
     if sq is None:
-        return 0.0
+        return 0.0, 0.0
     norm = sq.sqrt()
     coef = torch.clamp(max_norm / (norm + 1e-6), max=1.0)
     for g in opt.param_groups:
         for p in g["params"]:
             if p.grad is not None:
                 p.grad.mul_(coef.to(p.grad.dtype))
-    return float(norm)
+    return float(norm), float(plain.sqrt())

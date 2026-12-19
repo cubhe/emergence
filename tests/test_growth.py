@@ -223,6 +223,35 @@ def assert_same_ckpt(c1, c2):
         assert g1 == g2
 
 
+def test_micro_batching_matches_full_batch(tmp_path):
+    data = tmp_path / "train.bin"
+    write_tokens(data)
+    T.main(common(tmp_path / "m4", data) + ["--stop-step", "5", "--micro-batch", "4"])
+    T.main(common(tmp_path / "m1", data) + ["--stop-step", "5", "--micro-batch", "1"])
+    c4, c1 = final_state(tmp_path / "m4"), final_state(tmp_path / "m1")
+    for k in c4["model"]:
+        torch.testing.assert_close(c4["model"][k], c1["model"][k], atol=1e-5, rtol=1e-4)
+
+
+def test_resume_refuses_changed_data_settings(tmp_path):
+    data = tmp_path / "train.bin"
+    write_tokens(data)
+    T.main(common(tmp_path / "r", data) + ["--stop-step", "3"])
+    with pytest.raises(SystemExit):
+        T.main(common(tmp_path / "r", data) + ["--stop-step", "5", "--data-seed", "7"])
+    with pytest.raises(SystemExit):
+        T.main(common(tmp_path / "r", data) + ["--stop-step", "5", "--micro-batch", "2"])
+    with pytest.raises(SystemExit):
+        T.main(common(tmp_path / "r", data) + ["--stop-step", "5", "--lr", "1e-3"])
+
+
+def test_schedule_reaches_zero_at_last_step():
+    oc = OptimConfig(total_steps=100, warmup_steps=10, decay_frac=0.2)
+    from emergence.optim import schedule
+    assert schedule(79, oc) == 1.0 and schedule(80, oc) == 1.0 and schedule(99, oc) == 0.0
+    assert 0 < schedule(90, oc) < 1
+
+
 def test_uint16_tokens_roundtrip(tmp_path):
     tok = write_tokens(tmp_path / "a.bin", n=17 * 50)
     assert tok.max() > 32767                      # values above int16 range survive

@@ -59,6 +59,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=Path, default=Path("/global/scratch/users/cubhe/emergence/runs/p0a_rosetta"))
     ap.add_argument("--theta", type=float, default=0.2)
+    ap.add_argument("--probe", type=Path, default=Path("/global/scratch/users/cubhe/emergence/data/probe_pile_val_10M.npz"))
     args = ap.parse_args()
     rep = {"theta": args.theta, "full": {}, "perm_exact": {}, "tau": {}, "verdict": None}
 
@@ -66,6 +67,18 @@ def main() -> None:
         m = load(args.runs / f"full/match_step{s}/matches.npz")
         if m is not None:
             rep["full"][s] = decompose(m)
+
+    # share of the 100k-token prefix whose token ID occurs once there (left in place by the within-token
+    # permutation); the rest of frac_tokens_fixed is random fixed points of the permutation
+    probe = np.load(args.probe)
+    real_summary = args.runs / "perm_exact_100k" / "step1000" / "real" / "summary.json"
+    n_prefix = json.loads(real_summary.read_text())["n_tokens"]           # rows of whole batches of 8
+    cum = np.cumsum(probe["lengths"])
+    n_seq = int(np.searchsorted(cum, n_prefix)) + 1
+    assert cum[n_seq - 1] == n_prefix, (cum[n_seq - 1], n_prefix)
+    ids = np.concatenate([probe["tokens"][r, :probe["lengths"][r]] for r in range(n_seq)])
+    _, inv, cnt = np.unique(ids, return_inverse=True, return_counts=True)
+    rep["prefix_100k"] = {"n_tokens": int(len(ids)), "frac_singleton_tokens": float((cnt[inv] == 1).mean())}
 
     pe = args.runs / "perm_exact_100k"
     for s in STEPS:
@@ -86,7 +99,10 @@ def main() -> None:
             i = list(z["steps"]).index(s)
             # full-probe Rosetta pairs of step s (not controls), evaluated at step s
             sel = ((z["full_mask"] & (1 << i)) != 0) & ~z["is_control"].astype(bool)
-            rep["tau"][s] = {"median_tau_own_pairs": float(np.nanmedian(z["tau"][sel])), "n": int(sel.sum())}
+            hi = sel & (z["corr_pooled"] >= args.theta)        # descriptive: the pairs that make up N_theta
+            rep["tau"][s] = {"median_tau_own_pairs": float(np.nanmedian(z["tau"][sel])), "n": int(sel.sum()),
+                             "median_tau_corr_ge_theta": float(np.nanmedian(z["tau"][hi])) if hi.any() else None,
+                             "n_corr_ge_theta": int(hi.sum())}
 
     rep["verdict"] = verdict(rep, args.theta)
     (args.runs / "calibration.json").write_text(json.dumps(rep, indent=1))
@@ -153,6 +169,16 @@ def render(rep: dict) -> str:
                 fx = "–" if r["frac_tokens_fixed"] is None else f"{r['frac_tokens_fixed']:.1%}"
                 L.append(f"| {s} | {name} | {r['n_tokens']:,} | {fx} | "
                          + " | ".join(f"{r['n_theta'][f'{t:.1f}']:,}" for t in THETAS) + " |")
+    p = rep["prefix_100k"]
+    L += ["", f"Within the {p['n_tokens']:,}-token prefix, {p['frac_singleton_tokens']:.1%} of tokens have a token ID that "
+          "occurs only once there (kept in place by the within-token permutation); the rest of the fixed share is "
+          "random fixed points."]
+    if rep["tau"]:
+        L += ["", "**Token share tau of the full-probe pairs, evaluated at their own step (10M tokens).**", "",
+              "| step | pairs | median tau | pairs with pooled corr >= theta | their median tau |", "|---:|---:|---:|---:|---:|"]
+        for s, t in rep["tau"].items():
+            hi = "–" if t["median_tau_corr_ge_theta"] is None else f"{t['median_tau_corr_ge_theta']:.3f}"
+            L.append(f"| {s} | {t['n']:,} | {t['median_tau_own_pairs']:.3f} | {t['n_corr_ge_theta']:,} | {hi} |")
     L += ["", f"**Criterion H0a-1'' (theta = {rep['theta']}).** " + json.dumps(rep["verdict"], ensure_ascii=False)]
     return "\n".join(L) + "\n"
 

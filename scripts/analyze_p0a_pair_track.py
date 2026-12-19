@@ -44,10 +44,12 @@ def thresholds(ctrl_corr: np.ndarray, ctrl_group: np.ndarray, n_cells: int) -> t
 
 
 def classify(corr_s, corr_t, grp, q95, q99) -> dict:
-    kept = (corr_t >= q99[grp]) & (corr_t >= 0.5 * corr_s)
-    vanished = corr_t < q95[grp]
-    weakened = ~kept & ~vanished
-    return {"kept": kept, "weakened": weakened, "vanished": vanished}
+    """Registered classes; pairs with a non-finite correlation or threshold are 'invalid' (not weakened)."""
+    valid = np.isfinite(corr_s) & np.isfinite(corr_t) & np.isfinite(q95[grp]) & np.isfinite(q99[grp])
+    kept = valid & (corr_t >= q99[grp]) & (corr_t >= 0.5 * corr_s)
+    vanished = valid & (corr_t < q95[grp])
+    weakened = valid & ~kept & ~vanished
+    return {"kept": kept, "weakened": weakened, "vanished": vanished, "invalid": ~valid}
 
 
 def main() -> None:
@@ -84,7 +86,7 @@ def main() -> None:
             if s not in z or t not in z:
                 continue
             j = steps.index(t)
-            counts = {"kept": 0, "weakened": 0, "vanished": 0}
+            counts = {"kept": 0, "weakened": 0, "vanished": 0, "invalid": 0}
             ratios, cs_all, ct_all = [], [], []
             n_sel = 0
             for p in (0, 1):
@@ -127,12 +129,12 @@ def render(r: dict) -> str:
     if r["missing_pair_track"]:
         L.append("缺少存档：" + "，".join(map(str, r["missing_pair_track"])))
     L += ["## 主分析：半探针选出、另一半评价（两半合计）", "",
-          "| s → t | 配对数 | 保持 | 减弱 | 消失 | corr_s 中位数 [四分位] | corr_t | corr_t / a_best_val_t |",
-          "|---|---:|---:|---:|---:|---|---|---|"]
+          "| s → t | 配对数 | 保持 | 减弱 | 消失 | 无效 | corr_s 中位数 [四分位] | corr_t | corr_t / a_best_val_t |",
+          "|---|---:|---:|---:|---:|---:|---|---|---|"]
     for x in r["main"]:
         L.append(f"| {x['s']} → {x['t']} | {x['n']:,} | {x['kept']:,} ({pct(x['frac_kept'])}) | "
                  f"{x['weakened']:,} ({pct(x['frac_weakened'])}) | {x['vanished']:,} ({pct(x['frac_vanished'])}) | "
-                 f"{f2(x['corr_s_q'])} | {f2(x['corr_t_q'])} | {f2(x['ratio_corr_t_to_best_t_q'])} |")
+                 f"{x['invalid']:,} | {f2(x['corr_s_q'])} | {f2(x['corr_t_q'])} | {f2(x['ratio_corr_t_to_best_t_q'])} |")
     L += ["", "## 描述：全探针配对（同一批 token 选出并评价，有选择偏差）", "",
           "| s → t | 配对数 | 保持 | 减弱 | 消失 |", "|---|---:|---:|---:|---:|"]
     for x in r["descriptive_full"]:

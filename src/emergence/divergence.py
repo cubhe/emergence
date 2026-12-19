@@ -40,6 +40,7 @@ class CopyPairMoments:
         vb = (self.sbb / n - mb.square()).clamp_min(0)
         cov = self.sab / n - ma * mb
         corr = cov / (va * vb).sqrt().clamp_min(1e-30)
+        corr = torch.where((va > 0) & (vb > 0), corr, torch.full_like(corr, float("nan")))   # constant copy: undefined
         return {"n": torch.tensor(n), "mean_a": ma + self.shift_a.double(), "mean_b": mb + self.shift_b.double(),
                 "var_a": va, "var_b": vb, "corr": corr, "D": 1 - corr,
                 "freq_a": self.pos_a / n, "freq_b": self.pos_b / n}

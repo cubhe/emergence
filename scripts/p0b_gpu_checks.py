@@ -40,6 +40,8 @@ def main() -> None:
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     rep = {"gpu": torch.cuda.get_device_name(0)}
+    if any(args.out.iterdir()):
+        raise SystemExit(f"{args.out} is not empty")
     base = ["--train-data", str(args.train_data), "--device", "cuda", "--total-steps", "15259",
             "--ckpt-every", "100000", "--log-every", "10", "--deterministic"]
     small = base + ["--batch", "8"]          # determinism checks: 0b model, smaller batch
@@ -57,6 +59,7 @@ def main() -> None:
     rep["split_resume_bitwise"] = same(ck(o / "A1"), ck(o / "A2"))
     T.main(small + ["--out", str(o / "A3")] + sp + ["--stop-step", "14"])
     rep["split_rerun_bitwise"] = same(ck(o / "A1"), ck(o / "A3"))
+    (o / "gpu_checks.json").write_text(json.dumps(rep, indent=1))
 
     # 2. bf16 function-preservation error of split / expand at the trunk checkpoint
     model, opt, step, oc, _ = T.load(o / "trunk/step000010.pt", torch.device("cuda"))
@@ -83,6 +86,7 @@ def main() -> None:
                 "max_abs": float(d.max()), "max_rel": float((d / before[amp].abs().clamp_min(1e-3)).max()),
                 "mean_abs": float(d.mean())}
     rep["function_preservation"] = errs
+    (o / "gpu_checks.json").write_text(json.dumps(rep, indent=1))
 
     # 3. seconds per step at the 0b configuration (batch 64 x 1024), base width and after split
     for name, extra in (("base", []), ("split", sp)):

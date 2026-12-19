@@ -85,37 +85,48 @@ def load(path: Path, device: torch.device) -> tuple[Transformer, torch.optim.Ada
 
 
 def train_steps(model, opt, oc: OptimConfig, data: ChunkData, start: int, stop: int, device: torch.device,
-                on_step=None) -> int:
-    """Train steps start..stop-1; on_step(step_done, metrics) is called after each update."""
+                on_step=None, micro_batch: int = 16) -> int:
+    """Train steps start..stop-1; on_step(step_done, metrics) is called after each update.
+
+    Each step's batch is processed in micro-batches of micro_batch sequences whose gradients are
+    accumulated (loss of each micro-batch weighted by its share of the batch's sequences); the update is
+    the same as for one full batch up to floating-point summation order.
+    """
     use_amp = device.type == "cuda"
     model.train()
     for step in range(start, stop):
         lr = set_lr(opt, step, oc)
         tok = data.get(step).to(device, non_blocking=True)
-        x, y = tok[:, :-1], tok[:, 1:]
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
-            _, loss = model(x, y)
-        loss.backward()
-        gnorm = clip_grad_weighted(opt, oc.clip) if oc.clip > 0 else float("nan")
+        total = 0.0
+        for chunk in tok.split(micro_batch):
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
+                _, loss = model(chunk[:, :-1], chunk[:, 1:])
+            w = chunk.shape[0] / tok.shape[0]
+            (loss * w).backward()
+            total += float(loss.detach()) * w
+        gnorm, plain = clip_grad_weighted(opt, oc.clip) if oc.clip > 0 else (float("nan"), float("nan"))
         opt.step()
         opt.zero_grad(set_to_none=True)
         if on_step is not None:
-            on_step(step + 1, {"loss": float(loss), "lr": lr, "grad_norm": gnorm})
+            on_step(step + 1, {"loss": total, "lr": lr, "grad_norm": gnorm, "grad_norm_plain": plain,
+                               "clipped": bool(gnorm > oc.clip)})
     return stop
 
 
 @torch.no_grad()
-def evaluate(model, data: ChunkData, n_batches: int, device: torch.device) -> float:
+def evaluate(model, data: ChunkData, n_batches: int, device: torch.device, micro_batch: int = 16) -> float:
+    """Mean next-token loss over the first n_batches batches of data (equal-length sequences)."""
     use_amp = device.type == "cuda"
     model.eval()
-    tot = 0.0
+    tot, n = 0.0, 0
     for k in range(n_batches):
-        tok = data.get(k).to(device)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
-            _, loss = model(tok[:, :-1], tok[:, 1:])
-        tot += float(loss)
+        for chunk in data.get(k).to(device).split(micro_batch):
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=use_amp):
+                _, loss = model(chunk[:, :-1], chunk[:, 1:])
+            tot += float(loss) * chunk.shape[0]
+            n += chunk.shape[0]
     model.train()
-    return tot / n_batches
+    return tot / n
 
 
 def apply_growth(args, model, opt, oc: OptimConfig, step: int):
@@ -136,7 +147,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--train-data", type=Path, required=True, help="directory of train .bin files (or one file)")
     ap.add_argument("--eval-data", type=Path, default=None)
-    ap.add_argument("--eval-batches", type=int, default=16)
+    ap.add_argument("--eval-batches", type=int, default=64, help="fixed subset: the first batches of the eval stream")
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--init-seed", type=int, default=0)
     ap.add_argument("--data-seed", type=int, default=0)
@@ -153,6 +164,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--width-mult", type=float, default=1.0, help="m of the FFN relative to the base width (group C: 2)")
     ap.add_argument("--ctx", type=int, default=1024)
     ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--micro-batch", type=int, default=16, help="sequences per forward pass (gradient accumulation)")
     # optimizer
     for k, v in OptimConfig().to_dict().items():
         ap.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
@@ -177,18 +189,34 @@ def main(argv: list[str] | None = None) -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     args_dict = {k: str(v) for k, v in vars(args).items()}
     latest = args.out / "ckpt_latest.pt"
+    files = token_files(args.train_data)
+    # everything that fixes the data order and the per-step computation; checked on resume and branching
+    signature = {"data_seed": args.data_seed, "batch": args.batch, "micro_batch": args.micro_batch,
+                 "files": [[f.name, f.stat().st_size] for f in files], "deterministic": args.deterministic}
 
+    cli_oc = OptimConfig(**{k: getattr(args, k) for k in OptimConfig().to_dict()})
+
+    def check_signature(ck: dict, where: Path) -> None:
+        saved = ck["extra"].get("data")
+        if saved != signature:
+            raise SystemExit(f"data/compute settings differ from {where}: saved {saved}, now {signature}")
+        if ck["optim_cfg"] != cli_oc.to_dict():
+            raise SystemExit(f"optimizer settings differ from {where}: saved {ck['optim_cfg']}, now {cli_oc.to_dict()}")
+
+    extra = {"data": signature}
     if latest.exists():
-        model, opt, step, oc, _ = load(latest, device)
+        model, opt, step, oc, ck = load(latest, device)
+        check_signature(ck, latest)
         print(f"resumed {latest} at step {step}", flush=True)
     elif args.init_from is not None:
-        model, opt, step, oc, _ = load(args.init_from, device)
+        model, opt, step, oc, ck = load(args.init_from, device)
+        check_signature(ck, args.init_from)
         opt = apply_growth(args, model, opt, oc, step)
-        save(args.out / f"grown_step{step:06d}.pt", model, opt, step, oc, args_dict)
-        save(latest, model, opt, step, oc, args_dict)
+        save(args.out / f"grown_step{step:06d}.pt", model, opt, step, oc, args_dict, extra)
+        save(latest, model, opt, step, oc, args_dict, extra)
         print(f"branch from {args.init_from} at step {step}, grow={args.grow}", flush=True)
     else:
-        oc = OptimConfig(**{k: getattr(args, k) for k in OptimConfig().to_dict()})
+        oc = cli_oc
         cfg = ModelConfig(vocab_size=args.vocab_size, d_model=args.d_model, n_layers=args.n_layers, n_heads=args.n_heads, d_ff=args.d_ff,
                           ctx=args.ctx)
         model = Transformer(cfg)
@@ -196,9 +224,9 @@ def main(argv: list[str] | None = None) -> None:
         model.to(device)
         opt = build_optimizer(model, oc, width_mult=args.width_mult)
         step = 0
-        save(latest, model, opt, step, oc, args_dict)
+        save(latest, model, opt, step, oc, args_dict, extra)
 
-    data = ChunkData(token_files(args.train_data), model.cfg.ctx, args.batch, args.data_seed)
+    data = ChunkData(files, model.cfg.ctx, args.batch, args.data_seed)
     eval_data = ChunkData(token_files(args.eval_data), model.cfg.ctx, args.batch, 0) if args.eval_data else None
     stop = min(args.stop_step or oc.total_steps, oc.total_steps)
     log = open(args.out / "log.jsonl", "a")
@@ -211,15 +239,15 @@ def main(argv: list[str] | None = None) -> None:
             rec = {"step": s, **met, "sec_per_step": (now - last[0]) / args.log_every}
             last[0] = now
             if eval_data is not None and s % args.eval_every == 0:
-                rec["eval_loss"] = evaluate(model, eval_data, args.eval_batches, device)
+                rec["eval_loss"] = evaluate(model, eval_data, args.eval_batches, device, args.micro_batch)
             log.write(json.dumps(rec) + "\n")
             log.flush()
         if s in save_steps:
-            save(args.out / f"step{s:06d}.pt", model, opt, s, oc, args_dict)
+            save(args.out / f"step{s:06d}.pt", model, opt, s, oc, args_dict, extra)
         if s % args.ckpt_every == 0 or s == stop:
-            save(latest, model, opt, s, oc, args_dict)
+            save(latest, model, opt, s, oc, args_dict, extra)
 
-    train_steps(model, opt, oc, data, step, stop, device, on_step)
+    train_steps(model, opt, oc, data, step, stop, device, on_step, args.micro_batch)
     log.close()
     print(json.dumps({"stopped_at": stop, "seconds": round(time.time() - t0, 1)}), flush=True)
 

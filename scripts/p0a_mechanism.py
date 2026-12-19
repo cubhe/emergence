@@ -153,9 +153,10 @@ def run_ridge(args, probe: dict, dev: torch.device) -> None:
             del cap_t, cap_f
         t_pass = time.time() - t0
         shape = (2, len(lambdas), n_layers * d_ff)
-        res = {k: np.full(shape, np.nan, dtype=np.float32) for k in
-               ("inner_r2", "inner_r2_excl", "outer_r2", "outer_r2_excl")}
-        res |= {k: np.full((2, n_layers * d_ff), np.nan, dtype=np.float32) for k in ("rho2", "rho2_excl")}
+        # float64: neighbouring lambdas can differ by less than float32 resolution (lambda choice, boundary share)
+        res = {k: np.full(shape, np.nan) for k in ("inner_r2", "inner_r2_excl", "outer_r2", "outer_r2_excl")}
+        res |= {k: np.full((2, n_layers * d_ff), np.nan) for k in ("rho2", "rho2_excl")}
+        singular = []
         n_fold = None
         for layer, fm in enumerate(fms):
             sl = slice(layer * d_ff, (layer + 1) * d_ff)
@@ -169,10 +170,12 @@ def run_ridge(args, probe: dict, dev: torch.device) -> None:
                     res[f"outer_{key}"][s, :, sl] = outer[key].cpu().numpy()
                 res["rho2"][s, sl] = outer["rho2"].cpu().numpy()
                 res["rho2_excl"][s, sl] = outer["rho2_excl"].cpu().numpy()
+                if any(x["singular_lambda0"] for x in inner + [outer]):
+                    singular.append([layer, s])
             fms[layer] = None    # free host memory of finished layers
             print(f"{path.name} layer {layer} solved at {time.time() - t0:.0f} s", flush=True)
         np.savez(out_file, **res, lambdas=np.array(lambdas), n_tokens_per_fold=n_fold,
-                 splits=np.array(SPLITS))
+                 splits=np.array(SPLITS), singular_lambda0=np.array(singular, dtype=np.int64).reshape(-1, 2))
         print(json.dumps({"target": str(args.model_target), "features": str(path),
                           "seconds_pass": round(t_pass, 1), "seconds_total": round(time.time() - t0, 1)}),
               flush=True)

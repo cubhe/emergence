@@ -78,11 +78,13 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
     Returns r2 (len(lambdas), q) with all features, rho2 (q,) the squared eval-set correlation of the
     single feature with the largest |corr| on the fit set, and, when exclude (q,) int64 is given
     (-1 = nothing to exclude), r2_excl and rho2_excl with feature exclude[j] removed for target j.
-    Features are standardised with the fit set's std; dead features (std < 1e-12) get weight 0.
-    lambda = 0 is replaced by 1e-10.
+    Features are standardised with the fit set's std; dead features (std < 1e-12) are dropped.
+    lambda = 0 is ordinary least squares via a Cholesky inverse of the live features' correlation
+    matrix; if that matrix is singular the pseudo-inverse is used and singular_lambda0 is set.
     """
     sd = fit["cxx"].diagonal().clamp_min(0).sqrt()
-    inv_sd = torch.where(sd > 1e-12, 1 / sd.clamp_min(1e-12), torch.zeros_like(sd))
+    live = sd > 1e-12
+    inv_sd = torch.where(live, 1 / sd.clamp_min(1e-12), torch.zeros_like(sd))
     R = fit["cxx"] * inv_sd[:, None] * inv_sd[None, :]
     r = fit["cxy"] * inv_sd[:, None]                                      # (p, q)
     dmx, dmy = ev["mx"] - fit["mx"], ev["my"] - fit["my"]
@@ -91,23 +93,37 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
     eyy = ev["vy"] + dmy.square()
     vy_ev = ev["vy"].clamp_min(1e-30)
     p, q = r.shape
-    eye = torch.eye(p, dtype=R.dtype, device=R.device)
+    lv = torch.nonzero(live).squeeze(1)
+    pos = torch.full((p,), -1, dtype=torch.long, device=R.device)
+    pos[lv] = torch.arange(len(lv), device=R.device)
+    R_l, r_l = R[lv][:, lv], r[lv]
+    eye = torch.eye(len(lv), dtype=R.dtype, device=R.device)
     js = i = None
     if exclude is not None:
         js = torch.nonzero(exclude >= 0).squeeze(1)
-        i = exclude[js]
+        js = js[pos[exclude[js]] >= 0]                                    # excluding a dead feature changes nothing
+        i = pos[exclude[js]]                                              # position among live features
 
-    def score(w: torch.Tensor) -> torch.Tensor:
-        u = w * inv_sd[:, None]                                           # raw-space weights
+    def score(w_l: torch.Tensor) -> torch.Tensor:
+        u = torch.zeros(p, q, dtype=R.dtype, device=R.device)
+        u[lv] = w_l * inv_sd[lv, None]                                    # raw-space weights
         mse = eyy - 2 * (u * ezy).sum(0) + (u * (ezz @ u)).sum(0)
         return 1 - mse / vy_ev
 
-    out = {"r2": torch.empty(len(lambdas), q, dtype=R.dtype, device=R.device)}
+    out = {"r2": torch.empty(len(lambdas), q, dtype=R.dtype, device=R.device), "singular_lambda0": False}
     if exclude is not None:
         out["r2_excl"] = torch.empty_like(out["r2"])
     for li, lam in enumerate(lambdas):
-        A_inv = torch.linalg.inv(R + max(lam, 1e-10) * eye)
-        w = A_inv @ r                                                     # (p, q), standardised space
+        A = R_l + lam * eye if lam > 0 else R_l
+        L, info = torch.linalg.cholesky_ex(A)
+        if int(info) == 0:
+            A_inv = torch.cholesky_inverse(L)
+        else:
+            if lam > 0:
+                raise RuntimeError(f"R + {lam} I is not positive definite")
+            A_inv = torch.linalg.pinv(A, hermitian=True)
+            out["singular_lambda0"] = True
+        w = A_inv @ r_l                                                   # (p_live, q), standardised space
         out["r2"][li] = score(w)
         if exclude is not None:
             w[:, js] -= A_inv[:, i] * (w[i, js] / A_inv[i, i])[None, :]
@@ -125,6 +141,6 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
 
     out["rho2"] = best_single(corr_fit)
     if exclude is not None:
-        corr_fit[i, js] = 0.0
+        corr_fit[lv[i], js] = 0.0
         out["rho2_excl"] = best_single(corr_fit)
     return out

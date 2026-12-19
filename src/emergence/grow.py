@@ -14,7 +14,7 @@ expand()  group E: n_new neurons per layer in a new block with its own Parameter
           ~ N(0, init_std^2) (default d^-1/2), zero bias, zero output weights. Their optimizer state starts
           empty (step 0) and their learning rate ramps linearly from 0 over warmup_len steps.
           New down-projection columns use eta/m, m*lambda; old columns too (mup_old=True, group E) or
-          keep eta, lambda (mup_old=False, group E').
+          keep eta, lambda (mup_old=False, group E'). Clip weights stay 1 (only split blocks reweight).
 Both return a new AdamW optimizer holding the same settings and state for untouched parameters.
 """
 from __future__ import annotations
@@ -120,17 +120,15 @@ def expand(model: Transformer, opt: torch.optim.Optimizer, oc: OptimConfig, laye
         model.cfg.ffn_blocks[layer] = model.cfg.ffn_blocks[layer] + [n_new]
         pre = f"blocks.{layer}.ffn."
         ramp = {"warmup_start": step, "warmup_len": warmup_len}
+        # clip weights stay 1: no tensor of an expanded layer has its gradient scale changed by the growth
         settings[pre + f"up_w.{k}"] = {"name": pre + f"up_w.{k}", "lr_mult": 1.0, "weight_decay": oc.weight_decay,
-                                        "eps": oc.eps, "clip_weight": m} | ramp
+                                        "eps": oc.eps, "clip_weight": 1.0} | ramp
         settings[pre + f"up_b.{k}"] = {"name": pre + f"up_b.{k}", "lr_mult": 1.0, "weight_decay": 0.0,
-                                        "eps": oc.eps, "clip_weight": m} | ramp
+                                        "eps": oc.eps, "clip_weight": 1.0} | ramp
         settings[pre + f"down_w.{k}"] = {"name": pre + f"down_w.{k}", "lr_mult": 1.0 / m,
                                           "weight_decay": m * oc.weight_decay, "eps": oc.eps,
-                                          "clip_weight": 1.0 / m} | ramp
+                                          "clip_weight": 1.0} | ramp
         for j in range(k):
-            settings[pre + f"up_w.{j}"]["clip_weight"] = m
-            settings[pre + f"up_b.{j}"]["clip_weight"] = m
-            settings[pre + f"down_w.{j}"]["clip_weight"] = 1.0 / m
             if mup_old:
                 settings[pre + f"down_w.{j}"] |= {"lr_mult": 1.0 / m, "weight_decay": m * oc.weight_decay}
     return _rebuild(model, settings, states, oc)

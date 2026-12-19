@@ -15,6 +15,7 @@ import numpy as np
 
 MIN_EFFECT = 0.05          # registered: |Delta| >= 0.05 and the 95% bootstrap interval excludes 0
 N_BOOT = 2000
+BOUNDARY_TOL = 1e-4        # registered: a boundary lambda counts only if its inner R^2 beats the neighbour by > 1e-4
 
 
 def rosetta_mask(matches: Path, n: int) -> np.ndarray:
@@ -83,12 +84,18 @@ def boot_dod(x1, y1, x2, y2, seed: int = 0) -> dict:
             "positive": bool(lo > 0 and est >= MIN_EFFECT), "negative": bool(hi < 0 and est <= -MIN_EFFECT)}
 
 
-def chosen(z, key: str) -> tuple[np.ndarray, np.ndarray]:
-    """Per split and neuron: outer R^2 at the lambda with the best inner R^2; and whether it is a boundary."""
-    inner, outer = z[f"inner_{key}"], z[f"outer_{key}"]                  # (2, L, N)
+def chosen(z, key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per split and neuron: outer R^2 at the lambda with the best inner R^2, and lower / upper boundary flags.
+
+    A boundary choice counts only if its inner R^2 exceeds that of the adjacent lambda by > BOUNDARY_TOL.
+    """
+    inner, outer = z[f"inner_{key}"].astype(np.float64), z[f"outer_{key}"].astype(np.float64)   # (2, L, N)
     best = np.nanargmax(np.where(np.isfinite(inner), inner, -np.inf), axis=1)   # (2, N)
     val = np.take_along_axis(outer, best[:, None, :], 1)[:, 0, :]
-    return val.astype(np.float64), (best == 0) | (best == inner.shape[1] - 1)
+    last = inner.shape[1] - 1
+    lower = (best == 0) & (inner[:, 0, :] - inner[:, 1, :] > BOUNDARY_TOL)
+    upper = (best == last) & (inner[:, last, :] - inner[:, last - 1, :] > BOUNDARY_TOL)
+    return val, lower, upper
 
 
 def med(v: np.ndarray, idx: np.ndarray) -> float | None:
@@ -125,6 +132,17 @@ def main() -> None:
                "frac_pos_median": {k: float(np.median(z1["a_frac_pos"][groups[k]])) for k in ("G1", "G0")},
                "std_median": {k: float(np.median(z1["a_std"][groups[k]])) for k in ("G1", "G0")}},
            "missing": []}
+    # per-layer matching balance: standardised mean differences (G1 - G0) and candidates per G1 neuron
+    lb = []
+    for layer in range(n // args.d_ff):
+        i1, i0 = g1[g1 // args.d_ff == layer], g0[g1 // args.d_ff == layer]
+        nc = int((cand // args.d_ff == layer).sum())
+        row = {"layer": layer, "n_G1": int(len(i1)), "candidates_per_G1": nc / max(1, len(i1))}
+        for name, v in (("frac_pos", z1["a_frac_pos"]), ("log_std", np.log(z1["a_std"]))):
+            pool = np.concatenate([v[i1], v[cand[cand // args.d_ff == layer]]])
+            row[f"smd_{name}"] = float((v[i1].mean() - v[i0].mean()) / pool.std()) if len(i1) else None
+        lb.append(row)
+    out["matching_balance_by_layer"] = lb
 
     # (i) token identity and position
     tok = {}
@@ -156,18 +174,21 @@ def main() -> None:
         else:
             out["missing"].append(f.name)
     sets = {}
+    bfrac = lambda lo, up: {"lower": [float(lo[s][live].mean()) for s in (0, 1)],
+                            "upper": [float(up[s][live].mean()) for s in (0, 1)]}
     if "a" in ridge:
-        sets["alpha"], b_alpha = chosen(ridge["a"], "r2_excl")
-        sets["alpha_plus"], b_alpha_plus = chosen(ridge["a"], "r2")
+        sets["alpha"], *b_alpha = chosen(ridge["a"], "r2_excl")
+        sets["alpha_plus"], *b_alpha_plus = chosen(ridge["a"], "r2")
         sets["rho2_alpha"] = ridge["a"]["rho2_excl"].astype(np.float64)
         sets["rho2_alpha_plus"] = ridge["a"]["rho2"].astype(np.float64)
         out["lambdas"] = ridge["a"]["lambdas"].tolist()
-        out["lambda_boundary_frac"] = {"alpha": [float(b_alpha[s][live].mean()) for s in (0, 1)],
-                                       "alpha_plus": [float(b_alpha_plus[s][live].mean()) for s in (0, 1)]}
+        out["lambda_boundary_frac"] = {"alpha": bfrac(*b_alpha), "alpha_plus": bfrac(*b_alpha_plus)}
+        out["singular_lambda0_alpha"] = ridge["a"]["singular_lambda0"].tolist()
     if "b" in ridge:
-        sets["beta"], b_beta = chosen(ridge["b"], "r2")
+        sets["beta"], *b_beta = chosen(ridge["b"], "r2")
         sets["rho2_beta"] = ridge["b"]["rho2"].astype(np.float64)
-        out.setdefault("lambda_boundary_frac", {})["beta"] = [float(b_beta[s][live].mean()) for s in (0, 1)]
+        out.setdefault("lambda_boundary_frac", {})["beta"] = bfrac(*b_beta)
+        out["singular_lambda0_beta"] = ridge["b"]["singular_lambda0"].tolist()
     out["ridge"] = {f"split{s}": {k: {g: med(v[s], idx) for g, idx in groups.items()} for k, v in sets.items()}
                     for s in (0, 1)} if sets else {}
     if "alpha" in sets and "beta" in sets:
@@ -179,6 +200,9 @@ def main() -> None:
             ro = boot_diff(gap[g1], gap[g0])                             # G1 vs matched G0
             ag = boot_diff(a[g1], a[g0])
             ab_strong = boot_diff(a[g1[strong_sel]], b[g1[strong_sel]])
+            ab_g0 = boot_diff(a[g0], b[g0])                              # descriptive: own model vs other seed on G0
+            d_g1 = (a - b)[g1]
+            ab_paired = float(np.nanmedian(d_g1))                        # descriptive: median of per-neuron differences
             if ab["positive"] and ro["positive"]:
                 reading = "保留在本模型中、以分布式读出"
             elif ag["negative"] and not ab["positive"]:
@@ -186,7 +210,9 @@ def main() -> None:
             else:
                 reading = "未定"
             per_split.append({"alpha_minus_beta_G1": ab, "readout_gap_G1_minus_G0": ro,
-                              "alpha_G1_minus_G0": ag, "strong_alpha_minus_beta": ab_strong, "reading": reading})
+                              "alpha_G1_minus_G0": ag, "strong_alpha_minus_beta": ab_strong,
+                              "G0_alpha_minus_beta": ab_g0, "G1_median_of_alpha_minus_beta": ab_paired,
+                              "reading": reading})
         out["ridge"]["tests"] = per_split
         r = [p["reading"] for p in per_split]
         out["ridge"]["reading"] = r[0] if r[0] == r[1] else "未定"
@@ -236,13 +262,16 @@ def render(o: dict) -> str:
                 L.append(f"| {s} | {q} | " + " | ".join(fmt(row[g]) for g in groups) + " |")
         if "lambda_boundary_frac" in o:
             L.append("")
-            L.append("λ 落在边界的比例（活神经元；两组评价折）：" + "；".join(
-                f"{k} {v[0]:.3f} / {v[1]:.3f}" for k, v in o["lambda_boundary_frac"].items()))
+            L.append("λ 落在边界的比例（活神经元；下界 0 / 上界 10；两组评价折）：" + "；".join(
+                f"{k} 下界 {v['lower'][0]:.3f} / {v['lower'][1]:.3f}，上界 {v['upper'][0]:.3f} / {v['upper'][1]:.3f}"
+                for k, v in o["lambda_boundary_frac"].items()))
         for s, t in enumerate(o["ridge"].get("tests", [])):
             L.append(f"- 第 {s} 组：R²_α − R²_β（G1）{fmt_test(t['alpha_minus_beta_G1'])}；"
                      f"[R²_α − ρ²](G1 − G0) {fmt_test(t['readout_gap_G1_minus_G0'])}；"
                      f"R²_α(G1 − G0) {fmt_test(t['alpha_G1_minus_G0'])}；"
-                     f"强相关子集 R²_α − R²_β {fmt_test(t['strong_alpha_minus_beta'])}；判读：{t['reading']}")
+                     f"强相关子集 R²_α − R²_β {fmt_test(t['strong_alpha_minus_beta'])}；"
+                     f"G0 上 R²_α − R²_β {fmt_test(t['G0_alpha_minus_beta'])}；"
+                     f"G1 逐神经元差的中位数 {t['G1_median_of_alpha_minus_beta']:+.3f}；判读：{t['reading']}")
         if "reading" in o["ridge"]:
             L.append(f"- 两组合并的判读：{o['ridge']['reading']}")
     return "\n".join(L) + "\n"
