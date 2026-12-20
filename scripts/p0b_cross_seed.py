@@ -13,8 +13,11 @@ FFN layer one block of width 2n, copies j and j + n), the covariance of each twi
 Reported per delta (--deltas; PLAN 2c registers 0.02, 0.05, 0.10, main 0.05): Rosetta count and per-layer
 counts, merged units in a and b. Without merging (delta = 0), the twin pairs of a split model are classified
 by how many copies are matched (0, 1, 2), and pairs whose two copies match the two copies of one twin pair
-of the other model are counted ("double counted"). Output: <out>/<name>__<probe>.json and .npz (per delta, the
-Rosetta pairs as neuron ids, a merged unit named by its copy 1, and their correlations).
+of the other model are counted (same-parent double pairs, twins_a_same_parent_double; formerly "double
+counted", twins_a_double_counted; their random baseline is in scripts/report_p0b_cross_seed.py).
+Output: <out>/<name>__<probe>.json and .npz (per delta, the Rosetta pairs as neuron ids, a merged unit named
+by its copy 1, and their correlations); the .json records the sha256 of this script and of docs/PLAN.md at
+run time and the git HEAD.
 Forward passes use bf16 autocast on CUDA, as in training.
 """
 from __future__ import annotations
@@ -30,6 +33,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from analyze_p0b import provenance  # noqa: E402
 from p0b_divergence import hidden_activations, load_model  # noqa: E402
 
 DEAD_STD = 1e-6
@@ -148,7 +152,7 @@ def match(fin: dict, twins_a, twins_b, delta: float, min_corr: float, layer_widt
             twin_id_b[twins_b[:, 1]] = torch.arange(len(twins_b), device=pairs.device)
             both = k == 2
             t1, t2 = twin_id_b[p1[both]], twin_id_b[p2[both]]
-            res["twins_a_double_counted"] = int(((t1 == t2) & (t1 >= 0)).sum())
+            res["twins_a_same_parent_double"] = int(((t1 == t2) & (t1 >= 0)).sum())   # same-parent double pairs
     return res, torch.stack([ga, gb], 1).cpu().numpy(), pc.cpu().numpy()   # neuron ids (first copy of a unit)
 
 
@@ -221,7 +225,8 @@ def main() -> None:
             arrays[f"pairs_delta{d}"], arrays[f"corr_delta{d}"] = pairs, pc
         summary = {"a": str(pa), "b": str(pb), "probe": args.probe.stem, "n_tokens": int(fin["n_tokens"]),
                    "split_a": tw["a"] is not None, "split_b": tw["b"] is not None, "min_corr": args.min_corr,
-                   "results": results, "seconds_accumulate": round(t_acc, 1), "seconds_total": round(time.time() - t0, 1)}
+                   "results": results, "seconds_accumulate": round(t_acc, 1), "seconds_total": round(time.time() - t0, 1),
+                   "provenance": provenance(__file__)}
         np.savez(args.out / f"{name}__{args.probe.stem}.npz", **arrays)
         fj.write_text(json.dumps(summary, indent=1))
         print(json.dumps({"name": name, "n_rosetta": [r["n_rosetta"] for r in results],

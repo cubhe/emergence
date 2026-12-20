@@ -15,24 +15,39 @@ contribution min_c s_c / sum_c s_c >= 0.2 with s_c = |v_c| std(a_c), and D finit
 Decided on the FineWeb-Edu probe; the Pile probe is reported alongside. Descriptive sections (not part of
 V1 / V2): branch comparisons, drift control (scripts/p0b_drift.py) and its confound check. Correlations
 across pairs are computed within each layer and summarized by the median over layers (R5: pooling over
-layers inflates them). Writes <runs>/p0b_report.json/.md.
+layers inflates them). Writes <out>/p0b_report.json/.md (<out> must not exist); the JSON records the sha256
+of this script and of docs/PLAN.md at run time and the git HEAD, and the .md is rendered from the JSON.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import numpy as np
 from scipy.stats import rankdata, spearmanr
 
+REPO = Path(__file__).resolve().parents[1]
+GROW = 4578
 FINAL = 15259
 D_HI = 0.2
 # floor on (1 - rho_1^2)(1 - rho_2^2) in drift_partial: below it (e.g. one copy with |rho| > 1 - 5e-9, or both
 # with |rho| > 1 - 5e-5) the numerator c_12 - rho_1 rho_2 is of the size of the correlations' rounding error,
 # and dividing by sqrt(den) < 1e-4 would amplify that error into the partial correlation
 PARTIAL_DEN_MIN = 1e-8
+
+
+def provenance(script: str | Path) -> dict:
+    """sha256 of the running script and of docs/PLAN.md at run time, the git HEAD of the repo and the tracked
+    files that differ from it (git status --porcelain)."""
+    sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    git = lambda *a: subprocess.run(["git", "-C", str(REPO), *a], capture_output=True, text=True).stdout
+    return {"script": str(Path(script).resolve()), "script_sha256": sha(script),
+            "plan_sha256": sha(REPO / "docs/PLAN.md"), "git_head": git("rev-parse", "HEAD").strip() or None,
+            "git_modified": [s.strip() for s in git("status", "--porcelain", "--untracked-files=no").splitlines()]}
 
 
 def effective(z) -> np.ndarray:
@@ -145,18 +160,30 @@ def drift_partial(r1: np.ndarray, r2: np.ndarray, c: np.ndarray) -> np.ndarray:
     return np.clip(p, -1, 1)
 
 
-def confound(zc, zr, dc, dr, db) -> dict:
+def confound(zc, zr, dc, dr, db, zg=None) -> dict:
     """Descriptive confound check (R5), center vs center_rep at one step, on pairs effective in both whose
     drift quantities are finite. Per layer: Spearman correlation of D across the two branches, and the same
     with the rank of 1 - rho_B^2 (the parent's own drift in B) regressed out; Spearman of D_center with
     1 - rho_B^2; the same two cross-branch correlations for decoupling U = 1 - partial correlation. Medians
     over layers. Atrophy: parents not effective in a branch; per layer the overlap enrichment
-    |A_c & A_r| / (|A_c||A_r| / n), median over layers with both sets non-empty."""
+    |A_c & A_r| / (|A_c||A_r| / n), median over layers with both sets non-empty.
+    R6 / T1 additions (appended fields; the fields above are unchanged): the cross-branch Spearman of D with
+    the rank of a parent property regressed out instead of B drift, on the same pairs (those with the
+    property finite), median over layers:
+      freq_parent: the parent's activation frequency on the probe at the growth step (dc["freq_parent"] from
+          scripts/p0b_drift.py; the same parent and probe in all three drift files);
+      vnorm_parent: the parent's output-weight norm |v|, read as |v_1| + |v_2| of center right after growth
+          (zg, its grown-step divergence file): copies v/2 +- eps with eps orthogonal to v and
+          |eps| = eps_rel |v/2| per column, so the sum is |v| sqrt(1 + eps_rel^2), the same ranks as |v|.
+          None without zg."""
     ec, er = effective(zc), effective(zr)
     uc, ur = (1 - drift_partial(d["rho_1"], d["rho_2"], d["c_12"]) for d in (dc, dr))
     bdrift = 1 - np.clip(db["rho_1"], -1, 1) ** 2
     m = ec & er & np.isfinite(bdrift) & np.isfinite(uc) & np.isfinite(ur)
     out = {k: [] for k in ("D", "D_given_B", "Dc_vs_B", "U", "U_given_B", "atrophy_enrichment")}
+    parent = {"D_given_freq_parent": dc["freq_parent"],
+              "D_given_vnorm_parent": None if zg is None else zg["vnorm_a"] + zg["vnorm_b"]}
+    extra = {k: [] for k in parent}
     for l in range(m.shape[0]):
         k = m[l]
         if k.sum() > 2:
@@ -166,6 +193,9 @@ def confound(zc, zr, dc, dr, db) -> dict:
             out["Dc_vs_B"].append(spearmanr(Dc, B).statistic)
             out["U"].append(spearmanr(Uc, Ur).statistic)
             out["U_given_B"].append(partial_spearman(Uc, Ur, B))
+            for name, z in parent.items():
+                if z is not None and (kz := k & np.isfinite(z[l])).sum() > 2:
+                    extra[name].append(partial_spearman(zc["D"][l][kz], zr["D"][l][kz], z[l][kz]))
         ac, ar = ~ec[l], ~er[l]
         if ac.sum() * ar.sum() > 0:
             out["atrophy_enrichment"].append(float((ac & ar).sum() / (ac.sum() * ar.sum() / ac.size)))
@@ -174,6 +204,7 @@ def confound(zc, zr, dc, dr, db) -> dict:
     res.update({"n": int(m.sum()), "n_atrophied": [int((~ec).sum()), int((~er).sum())],
                 "atrophy_enrichment_layer_median": float(np.median(out["atrophy_enrichment"]))
                 if out["atrophy_enrichment"] else None})
+    res.update({f"spearman_{k}_layer_median": (float(np.median(v)) if v else None) for k, v in extra.items()})
     return res
 
 
@@ -206,7 +237,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=Path, default=Path("/global/scratch/users/cubhe/emergence/runs/p0b"))
     ap.add_argument("--probes", nargs="+", default=["probe_fineweb_edu_10M", "probe_pile_val_10M"])
+    ap.add_argument("--out", type=Path, required=True, help="new directory for p0b_report.json / .md")
     args = ap.parse_args()
+    if args.out.exists():
+        raise SystemExit(f"{args.out} exists; refusing to overwrite")
     rep = {"seeds": {}, "decision_probe": args.probes[0]}
     for sd in sorted(args.runs.glob("seed*")):
         div = sd / "divergence"
@@ -247,11 +281,13 @@ def main() -> None:
                             per[s] = drift_summary(dz, effective(zd), load(drift, "B", s, probe))
                     seed["drift"][probe][b] = per
                 conf = {}
+                zg = div / f"center__grown_step{GROW:06d}__{probe}.npz"     # parent output norms
+                zg = np.load(zg) if zg.exists() else None
                 for s in steps:
                     zs = [load(div, "center", s, probe), load(div, "center_rep", s, probe)]
                     ds = [load(drift, b, s, probe) for b in ("center", "center_rep", "B")]
                     if all(x is not None for x in zs + ds):
-                        conf[s] = confound(*zs, *ds)
+                        conf[s] = confound(*zs, *ds, zg)
                 seed["confound"][probe] = conf
         rep["seeds"][sd.name] = seed
     dp = args.probes[0]
@@ -261,15 +297,24 @@ def main() -> None:
         h = [s[cond][dp]["holds"] for s in rep["seeds"].values() if dp in s[cond]]
         rep[f"{cond}_decision"] = seed_rule(h)
     rep["V2_degenerate_seeds"] = [n for n, s in rep["seeds"].items() if s["V2"].get(dp, {}).get("degenerate")]
-    (args.runs / "p0b_report.json").write_text(json.dumps(rep, indent=1))
-    (args.runs / "p0b_report.md").write_text(render(rep))
-    print(render(rep))
+    rep["provenance"] = provenance(__file__) | {"runs": str(args.runs.resolve())}
+    text = json.dumps(rep, indent=1)
+    md = render(json.loads(text))
+    args.out.mkdir(parents=True)
+    (args.out / "p0b_report.json").write_text(text)
+    (args.out / "p0b_report.md").write_text(md)
+    print(md)
 
 
 def render(r: dict) -> str:
     f = lambda x, p=3: "—" if x is None else (f"{x:.{p}f}" if isinstance(x, float) else str(x))
+    pv = r.get("provenance") or {}
     L = ["# Phase 0b：副本对分化与否决条件", "", "由 scripts/analyze_p0b.py 从 p0b_report.json 生成。判定探针："
-         + r["decision_probe"] + "。", "", f"- V1 判定：{r['V1_decision']}", f"- V2 判定：{r['V2_decision']}",
+         + r["decision_probe"] + "。", ""]
+    if pv:
+        L += [f"- 脚本 SHA-256 `{pv['script_sha256']}`；运行时 PLAN SHA-256 `{pv['plan_sha256']}`；"
+              f"git HEAD `{pv['git_head']}`（与 HEAD 不同的已跟踪文件：{', '.join(pv['git_modified']) or '无'}）", ""]
+    L += [f"- V1 判定：{r['V1_decision']}", f"- V2 判定：{r['V2_decision']}",
          f"- V2 退化（富集倍数上限的层间中位数 < 2，V2 必然成立；不改判定）的种子：{', '.join(r.get('V2_degenerate_seeds', [])) or '无'}",
          "", "以下跨对相关均为层内计算、取层间中位数。", ""]
     for name, s in r["seeds"].items():
@@ -307,11 +352,16 @@ def render(r: dict) -> str:
             if not cc:
                 continue
             L += ["", f"**描述（不改判定）：混淆检验，{probe}，center 与 center_rep 的共同有效对**（B 漂移 = 1 − ρ_B²；"
-                  "控制 = 两边的秩各自对 B 漂移的秩回归后取残差相关；萎缩 = 母体在该分支不是有效对）", "",
-                  "| step | 对数 | D 跨分支 Spearman | 控制 B 漂移后 | D_center 与 B 漂移的 Spearman | U 跨分支 Spearman | 控制 B 漂移后 | 萎缩数 center / rep | 萎缩重叠富集倍数 |",
-                  "|---:|---:|---:|---:|---:|---:|---:|---|---:|"]
+                  "控制 = 两边的秩各自对 B 漂移的秩回归后取残差相关；萎缩 = 母体在该分支不是有效对；"
+                  "控制母体激活频率、控制母体输出范数：同样的偏 Spearman，控制量换成母体在扩容步、同一探针上的激活频率"
+                  "（漂移文件的 freq_parent），或母体输出权重范数（取 center 扩容即刻两副本输出范数之和 = ‖v‖√(1+ε²)，"
+                  "秩与 ‖v‖ 相同；无扩容即刻文件时记 —）；这两列只对 D）", "",
+                  "| step | 对数 | D 跨分支 Spearman | 控制 B 漂移后 | 控制母体激活频率后 | 控制母体输出范数后 | D_center 与 B 漂移的 Spearman | U 跨分支 Spearman | 控制 B 漂移后 | 萎缩数 center / rep | 萎缩重叠富集倍数 |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|"]
             for st, x in cc.items():
                 L.append(f"| {st} | {x['n']:,} | {f(x['spearman_D_layer_median'])} | {f(x['spearman_D_given_B_layer_median'])} | "
+                         f"{f(x.get('spearman_D_given_freq_parent_layer_median'))} | "
+                         f"{f(x.get('spearman_D_given_vnorm_parent_layer_median'))} | "
                          f"{f(x['spearman_Dc_vs_B_layer_median'])} | {f(x['spearman_U_layer_median'])} | "
                          f"{f(x['spearman_U_given_B_layer_median'])} | {x['n_atrophied'][0]:,} / {x['n_atrophied'][1]:,} | "
                          f"{f(x['atrophy_enrichment_layer_median'], 1)} |")
