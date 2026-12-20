@@ -52,6 +52,33 @@ def v2_enrichment(zc, zr) -> tuple[float | None, list]:
     return (float(np.median(vals)) if vals else None), per_layer
 
 
+def compare(z1, z2) -> dict:
+    """Descriptive (not part of V1 / V2): two branches of one seed at one step, on pairs effective in both.
+
+    Per layer: enrichment |S1 & S2| / (|S1||S2| / N) of the D > 0.2 sets, its ceiling N / max(|S1|, |S2|)
+    (the overlap cannot exceed the smaller set), and the Spearman correlation of D. Medians over layers;
+    also the Spearman correlation pooled over layers.
+    """
+    mother = effective(z1) & effective(z2)
+    enr, ceil, rho = [], [], []
+    for layer in range(mother.shape[0]):
+        m = mother[layer]
+        n = int(m.sum())
+        s1, s2 = m & (z1["D"][layer] > D_HI), m & (z2["D"][layer] > D_HI)
+        if s1.sum() * s2.sum() > 0:
+            enr.append(float((s1 & s2).sum() / (s1.sum() * s2.sum() / n)))
+            ceil.append(n / max(int(s1.sum()), int(s2.sum())))
+        if n > 2:
+            rho.append(float(spearmanr(z1["D"][layer][m], z2["D"][layer][m]).statistic))
+    d1, d2 = z1["D"][mother], z2["D"][mother]
+    med = lambda v: float(np.median(v)) if v else None
+    return {"n_mother": int(mother.sum()),
+            "frac_D_gt_0.2": [float((d1 > D_HI).mean()), float((d2 > D_HI).mean())] if len(d1) else [None, None],
+            "enrichment_median": med(enr), "enrichment_ceiling_median": med(ceil),
+            "spearman_layer_median": med(rho),
+            "spearman_pooled": float(spearmanr(d1, d2).statistic) if len(d1) > 2 else None}
+
+
 def describe(z) -> dict:
     eff = effective(z)
     d = z["D"][eff]
@@ -76,10 +103,14 @@ def main() -> None:
         steps = sorted({int(re.search(r"step(\d+)", f.name.split("__")[1]).group(1)) for f in div.glob("*.npz")
                         if f.name.split("__")[1].startswith("step")})
         branches = sorted({f.name.split("__")[0] for f in div.glob("*.npz")})
-        seed = {"describe": {}, "V1": {}, "V2": {}}
+        seed = {"describe": {}, "V1": {}, "V2": {}, "compare_with_center": {}}
         for probe in args.probes:
             seed["describe"][probe] = {b: {s: describe(z) for s in steps if (z := load(div, b, s, probe)) is not None}
                                        for b in branches}
+            seed["compare_with_center"][probe] = {
+                b: {s: compare(zc_s, zb) for s in steps
+                    if (zc_s := load(div, "center", s, probe)) is not None and (zb := load(div, b, s, probe)) is not None}
+                for b in branches if b != "center"}
             zc, zr = load(div, "center", FINAL, probe), load(div, "center_rep", FINAL, probe)
             if zc is not None:
                 frac = describe(zc)["frac_D_gt_0.2"]
@@ -87,7 +118,8 @@ def main() -> None:
             if zc is not None and zr is not None:
                 med, per_layer = v2_enrichment(zc, zr)
                 seed["V2"][probe] = {"median_enrichment": med, "per_layer": per_layer,
-                                     "holds": None if med is None else bool(med < 2)}
+                                     "holds": None if med is None else bool(med < 2),
+                                     "ceiling_median": compare(zc, zr)["enrichment_ceiling_median"]}
         rep["seeds"][sd.name] = seed
     dp = args.probes[0]
     for cond in ("V1", "V2"):
@@ -109,7 +141,18 @@ def render(r: dict) -> str:
         for probe, v in s["V1"].items():
             L.append(f"- V1（{probe}）：D>0.2 的有效对比例 {f(v['frac_D_gt_0.2'], 4)}，成立：{v['holds']}")
         for probe, v in s["V2"].items():
-            L.append(f"- V2（{probe}）：富集倍数层间中位数 {f(v['median_enrichment'], 2)}，成立：{v['holds']}")
+            L.append(f"- V2（{probe}）：富集倍数层间中位数 {f(v['median_enrichment'], 2)}，成立：{v['holds']}；"
+                     f"该比值可能的上限（层间中位数）{f(v.get('ceiling_median'), 2)}")
+        for probe, d in s.get("compare_with_center", {}).items():
+            L += ["", f"**描述（不改判定）：各分支与 center 的比较，{probe}**", "",
+                  "| 分支 | step | 共同有效对 | D>0.2 比例（center / 分支） | 富集倍数中位数 | 其上限 | 层内 Spearman 中位数 | 合并 Spearman |",
+                  "|---|---:|---:|---|---:|---:|---:|---:|"]
+            for b, per in d.items():
+                for st, x in per.items():
+                    fr = x["frac_D_gt_0.2"]
+                    L.append(f"| {b} | {st} | {x['n_mother']:,} | {f(fr[0], 4)} / {f(fr[1], 4)} | "
+                             f"{f(x['enrichment_median'], 2)} | {f(x['enrichment_ceiling_median'], 2)} | "
+                             f"{f(x['spearman_layer_median'])} | {f(x['spearman_pooled'])} |")
         for probe, d in s["describe"].items():
             L += ["", f"**{probe}**", "", "| 分支 | step | 有效对 / 全部 | D>0.2 比例 | D 中位数 | 分半 Spearman |",
                   "|---|---:|---|---:|---:|---:|"]
