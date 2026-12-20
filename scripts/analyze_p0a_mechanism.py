@@ -184,11 +184,13 @@ def main() -> None:
         out["lambdas"] = ridge["a"]["lambdas"].tolist()
         out["lambda_boundary_frac"] = {"alpha": bfrac(*b_alpha), "alpha_plus": bfrac(*b_alpha_plus)}
         out["singular_lambda0_alpha"] = ridge["a"]["singular_lambda0"].tolist()
+        out["psd_projected_alpha"] = psd_summary(ridge["a"])
     if "b" in ridge:
         sets["beta"], *b_beta = chosen(ridge["b"], "r2")
         sets["rho2_beta"] = ridge["b"]["rho2"].astype(np.float64)
         out.setdefault("lambda_boundary_frac", {})["beta"] = bfrac(*b_beta)
         out["singular_lambda0_beta"] = ridge["b"]["singular_lambda0"].tolist()
+        out["psd_projected_beta"] = psd_summary(ridge["b"])
     out["ridge"] = {f"split{s}": {k: {g: med(v[s], idx) for g, idx in groups.items()} for k, v in sets.items()}
                     for s in (0, 1)} if sets else {}
     if "alpha" in sets and "beta" in sets:
@@ -230,6 +232,16 @@ def fmt_test(t: dict) -> str:
     return f"{t['delta']:+.3f} [{t['lo']:+.3f}, {t['hi']:+.3f}] (n={t['n']})"
 
 
+def psd_summary(z) -> dict | None:
+    """Rows of psd_projected (layer, split, fit, lambda, min_eig) from p0a_mechanism.py; None for older files."""
+    if "psd_projected" not in z.files:
+        return None
+    p = z["psd_projected"]
+    return {"n_fits": int(len(p)), "layers": sorted({int(x) for x in p[:, 0]}),
+            "lambdas": sorted({float(x) for x in p[:, 3]}),
+            "min_eig_range": [float(p[:, 4].min()), float(p[:, 4].max())] if len(p) else None}
+
+
 def render(o: dict) -> str:
     """Markdown report; every number comes from the dict o."""
     L = ["# Phase 0a 第 1c 项：2B 成员消失的机制", "", "由 scripts/analyze_p0a_mechanism.py 从 mechanism.json 生成。", ""]
@@ -265,6 +277,13 @@ def render(o: dict) -> str:
             L.append("λ 落在边界的比例（活神经元；下界 0 / 上界 10；两组评价折）：" + "；".join(
                 f"{k} 下界 {v['lower'][0]:.3f} / {v['lower'][1]:.3f}，上界 {v['upper'][0]:.3f} / {v['upper'][1]:.3f}"
                 for k, v in o["lambda_boundary_frac"].items()))
+            for k in ("alpha", "beta"):
+                ps, sg = o.get(f"psd_projected_{k}"), o.get(f"singular_lambda0_{k}", [])
+                if ps is None:
+                    continue
+                txt = (f"{ps['n_fits']} 次拟合（层 {ps['layers']}，λ {ps['lambdas']}，R 的最小特征值 "
+                       f"{ps['min_eig_range'][0]:.2e} 至 {ps['min_eig_range'][1]:.2e}）") if ps["n_fits"] else "0 次"
+                L.append(f"- 数值（{k}）：λ=0 奇异改用伪逆的（层, 组）{len(sg)} 个；R + λI 不正定、先投影到半正定锥的 {txt}")
         for s, t in enumerate(o["ridge"].get("tests", [])):
             L.append(f"- 第 {s} 组：R²_α − R²_β（G1）{fmt_test(t['alpha_minus_beta_G1'])}；"
                      f"[R²_α − ρ²](G1 − G0) {fmt_test(t['readout_gap_G1_minus_G0'])}；"
