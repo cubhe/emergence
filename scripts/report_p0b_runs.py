@@ -3,6 +3,8 @@
 
 Reads <runs>/gpu_checks/gpu_checks.json and <runs>/lr_select/lr*/log.jsonl; writes
 <runs>/lr_select/lr_select.json and a markdown report (docs/results/p0b_runs.md by default).
+Also summarizes the trunks and branches (<runs>/seed*/<run>/log.jsonl, seed*/growth_jump.json and the
+copy-pair D of the grown checkpoints in seed*/divergence/) into <runs>/p0b_runs.json and the same report.
 Rule (PLAN 2b, registered before the runs): the learning rate with the lowest eval_loss at step 1,000
 (first 64 batches of the FineWeb-Edu eval stream) is chosen; with any run missing step 1,000 no choice is made.
 """
@@ -13,8 +15,15 @@ import json
 import statistics
 from pathlib import Path
 
+import numpy as np
+
+from analyze_p0b import effective
+
 S = Path("/global/scratch/users/cubhe/emergence")
 SELECT_STEP = 1000
+GROW = 4578
+MID_EVAL, LAST_EVAL = 10500, 15000          # eval steps mid-branch and at the end
+PROBE_NAMES = ("probe_fineweb_edu_10M", "probe_pile_val_10M")
 
 
 def read_log(path: Path) -> list[dict]:
@@ -69,8 +78,92 @@ def main() -> None:
         lines.append(f"| {r['lr']:g} | {f(e.get(500))} | {f(e.get(SELECT_STEP))} | {f(r['loss_last'])} | "
                      f"{f(r['clipped_frac'], 2)} | {f(r['sec_per_step_median'], 3)} |")
     lines += ["", f"选定：{choice:g}" if choice is not None else "尚未选定（运行未全部到第 1,000 步）。", ""]
+    lines += branch_runs(a.runs)
     a.out_md.write_text("\n".join(lines))
     print(json.dumps({"complete": complete, "chosen_lr": choice}))
+
+
+def run_summary(recs: list[dict]) -> dict:
+    """Descriptive training-log summary. A record is one logged step (every 50 steps); its loss is that
+    step's batch loss. Spike measure: loss minus the median of the preceding (up to) 20 records."""
+    loss = [r["loss"] for r in recs]
+    resid = [loss[i] - statistics.median(loss[max(0, i - 20):i]) for i in range(5, len(loss))]
+    sps = [r["sec_per_step"] for r in recs[2:] if "sec_per_step" in r]
+    return {"first_step": recs[0]["step"], "last_step": recs[-1]["step"],
+            "eval_loss": {r["step"]: r["eval_loss"] for r in recs if "eval_loss" in r},
+            "clipped_frac": sum(bool(r.get("clipped")) for r in recs) / len(recs),
+            "grad_norm_plain_median": statistics.median(r["grad_norm_plain"] for r in recs),
+            "grad_norm_plain_max": max(r["grad_norm_plain"] for r in recs),
+            "resid_max": max(resid) if resid else None, "n_resid_gt_0.1": sum(x > 0.1 for x in resid),
+            "sec_per_step_median": statistics.median(sps) if sps else None}
+
+
+def grown_D(div: Path, branch: str, probe: str) -> dict | None:
+    """Copy-pair D right after the split (scripts/p0b_divergence.py on grown_step004578.pt)."""
+    f = div / f"{branch}__grown_step{GROW:06d}__{probe}.npz"
+    if not f.exists():
+        return None
+    z = np.load(f)
+    eff = effective(z)
+    d = z["D"][eff]
+    return {"n_effective": int(eff.sum()), "n_pairs": int(eff.size), "frac_D_gt_0.2": float((d > 0.2).mean()),
+            "median_D": float(np.median(d)), "max_D": float(d.max())}
+
+
+def branch_runs(runs: Path) -> list[str]:
+    """Trunks and branches (PLAN 2b-2c): eval losses, clipping, gradient norms, loss spikes, growth jump."""
+    out, L = {}, ["## 主干与分支（描述）", ""]
+    for sd in sorted(runs.glob("seed*")):
+        seed = {"runs": {}, "growth_jump": None, "grown_D": {}}
+        for d in sorted(p for p in sd.iterdir() if (p / "log.jsonl").exists()):
+            recs = read_log(d / "log.jsonl")
+            if recs:
+                seed["runs"][d.name] = run_summary(recs)
+        gj = sd / "growth_jump.json"
+        if gj.exists():
+            seed["growth_jump"] = json.loads(gj.read_text())
+        for b in ("center", "delta0.01", "delta0.05"):
+            seed["grown_D"][b] = {p: grown_D(sd / "divergence", b, p) for p in PROBE_NAMES}
+        out[sd.name] = seed
+    (runs / "p0b_runs.json").write_text(json.dumps(out, indent=1))
+
+    f = lambda x, p=4: "—" if x is None else f"{x:.{p}f}"
+    L += ["训练损失每 50 步记录一次（该步的批损失）。尖峰量：记录的损失减去其前 20 条记录的中位数。"
+          f"评价损失在评价流的前 64 批上计算，每 500 步一次（最后一次在 {LAST_EVAL} 步）。", "",
+          f"| 种子 | 运行 | 步 | 分叉附近 eval（步） | eval @{MID_EVAL} | eval @{LAST_EVAL} | 被裁剪比例 | 梯度范数 中位 / 最大 | "
+          "尖峰量最大 | 尖峰量 > 0.1 的记录数 | s/step |", "|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|"]
+    for sname, seed in out.items():
+        for rname, r in seed["runs"].items():
+            e = r["eval_loss"]
+            k = (max(e) if rname == "trunk" else min(e)) if e else None
+            first = f"{e[k]:.4f}（{k}）" if e else "—"
+            L.append(f"| {sname} | {rname} | {r['first_step']}–{r['last_step']} | {first} | "
+                     f"{f(e.get(MID_EVAL))} | {f(e.get(LAST_EVAL))} | {r['clipped_frac']:.3f} | "
+                     f"{r['grad_norm_plain_median']:.3f} / {r['grad_norm_plain_max']:.3f} | {f(r['resid_max'], 3)} | "
+                     f"{r['n_resid_gt_0.1']} | {f(r['sec_per_step_median'], 3)} |")
+    L += ["", "**扩容即刻的跳变**（`scripts/p0b_growth_jump.py`）：扩容前（主干 step 4,578）与扩容后（grown 检查点）的"
+          "评价损失（bf16 autocast，与训练相同），以及 fp32 logits 之差（前 2 个评价批）。B 不扩容，作为零对照。", "",
+          "| 种子 | 分支 | FFN 块 | Δ eval 损失 | logits max abs | logits mean abs | ‖Δz‖/‖z‖ |", "|---|---|---|---:|---:|---:|---:|"]
+    for sname, seed in out.items():
+        gj = seed["growth_jump"]
+        if gj is None:
+            L.append(f"| {sname} | （未测） | | | | | |")
+            continue
+        for b, r in gj["branches"].items():
+            z = r["logits_fp32"]
+            L.append(f"| {sname} | {b} | {r['ffn_blocks']} | {r['d_eval_loss']:.2e} | {z['max_abs']:.2e} | "
+                     f"{z['mean_abs']:.2e} | {z['rel_norm']:.2e} |")
+    L += ["", "**扩容即刻的副本对 D**（grown 检查点；ε 分裂只扰动下投影，两副本激活相同，center 作零对照）：", "",
+          "| 种子 | 分支 | 探针 | 有效对 | D>0.2 比例 | D 中位数 | D 最大 |", "|---|---|---|---:|---:|---:|---:|"]
+    for sname, seed in out.items():
+        for b, per in seed["grown_D"].items():
+            for p, r in per.items():
+                if r is None:
+                    L.append(f"| {sname} | {b} | {p} | （未测） | | | |")
+                else:
+                    L.append(f"| {sname} | {b} | {p} | {r['n_effective']:,} / {r['n_pairs']:,} | "
+                             f"{r['frac_D_gt_0.2']:.4f} | {r['median_D']:.4f} | {r['max_D']:.4f} |")
+    return L + [""]
 
 
 if __name__ == "__main__":
