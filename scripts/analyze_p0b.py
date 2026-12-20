@@ -8,8 +8,14 @@ contribution min_c s_c / sum_c s_c >= 0.2 with s_c = |v_c| std(a_c), and D finit
   V2 (per seed): center and center replicate at +0.7B; mother set = pairs effective in both; per layer,
       S_c, S_r = mother pairs with D > 0.2; enrichment = |S_c & S_r| / (|S_c||S_r| / N_layer); layers with
       |S_c||S_r| = 0 are skipped; V2 holds if the median enrichment over layers is < 2 (no layer: not evaluable).
-  Seed rule: a condition vetoes if it holds for both seeds; for one seed only, a third seed is needed.
-Decided on the FineWeb-Edu probe; the Pile probe is reported alongside. Writes <runs>/p0b_report.json/.md.
+  Seed rule: a condition vetoes if it holds for both seeds; for one seed only, a third seed is needed and
+      the majority over the three decides.
+  V2 degeneracy flag (R5, does not change the decision): per layer the enrichment cannot exceed
+      N_layer / max(|S_c|, |S_r|); if the median of that ceiling over layers is < 2, V2 holds whatever the data.
+Decided on the FineWeb-Edu probe; the Pile probe is reported alongside. Descriptive sections (not part of
+V1 / V2): branch comparisons, drift control (scripts/p0b_drift.py) and its confound check. Correlations
+across pairs are computed within each layer and summarized by the median over layers (R5: pooling over
+layers inflates them). Writes <runs>/p0b_report.json/.md.
 """
 from __future__ import annotations
 
@@ -19,7 +25,7 @@ import re
 from pathlib import Path
 
 import numpy as np
-from scipy.stats import spearmanr
+from scipy.stats import rankdata, spearmanr
 
 FINAL = 15259
 D_HI = 0.2
@@ -50,6 +56,33 @@ def v2_enrichment(zc, zr) -> tuple[float | None, list]:
         per_layer.append(float((sc & sr).sum() / (sc.sum() * sr.sum() / n)))
     vals = [v for v in per_layer if v is not None]
     return (float(np.median(vals)) if vals else None), per_layer
+
+
+def seed_rule(holds: list[bool]) -> str:
+    """Registered seed rule (2c): two seeds, veto if both hold and a third seed if one holds; three or more
+    seeds, majority."""
+    if len(holds) < 2:
+        return "inputs missing"
+    if len(holds) == 2:
+        return "veto" if all(holds) else "third seed needed" if any(holds) else "no veto"
+    k = sum(holds)
+    return "veto" if 2 * k > len(holds) else "tie" if 2 * k == len(holds) else "no veto"
+
+
+def layer_median_spearman(x: np.ndarray, y: np.ndarray, mask: np.ndarray) -> float | None:
+    """x, y, mask: (n_layers, n). Spearman correlation of x and y over the masked pairs of each layer with
+    more than 2 pairs; median over those layers."""
+    rho = [spearmanr(x[l][mask[l]], y[l][mask[l]]).statistic for l in range(mask.shape[0]) if mask[l].sum() > 2]
+    return float(np.median(rho)) if rho else None
+
+
+def partial_spearman(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> float:
+    """Spearman correlation of x and y with the rank of z regressed out of both (1-D arrays)."""
+    rx, ry, rz = rankdata(x), rankdata(y), rankdata(z)
+    A = np.c_[np.ones_like(rz), rz]
+    ex = rx - A @ np.linalg.lstsq(A, rx, rcond=None)[0]
+    ey = ry - A @ np.linalg.lstsq(A, ry, rcond=None)[0]
+    return float(np.corrcoef(ex, ey)[0, 1])
 
 
 def compare(z1, z2) -> dict:
@@ -83,10 +116,54 @@ def describe(z) -> dict:
     eff = effective(z)
     d = z["D"][eff]
     rel = spearmanr(z["D_half0"][eff], z["D_half1"][eff]).statistic if eff.sum() > 2 else None
+    ok = eff & np.isfinite(z["D_half0"]) & np.isfinite(z["D_half1"])
     return {"n_pairs": int(eff.size), "n_effective": int(eff.sum()),
             "frac_D_gt_0.2": float((d > D_HI).mean()) if len(d) else None,
             "median_D": float(np.median(d)) if len(d) else None,
-            "split_half_spearman": None if rel is None else float(rel)}
+            "split_half_spearman": None if rel is None else float(rel),
+            "split_half_spearman_layer_median": layer_median_spearman(z["D_half0"], z["D_half1"], ok)}
+
+
+def drift_partial(r1: np.ndarray, r2: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """Partial correlation of the two copies' drift given the parent, (c - r1 r2) / sqrt((1 - r1^2)(1 - r2^2)),
+    clipped to [-1, 1]; NaN where a copy has not drifted at all (r = +-1) or an input is NaN."""
+    r1, r2, c = (np.clip(v, -1, 1) for v in (r1, r2, c))
+    den = (1 - r1 ** 2) * (1 - r2 ** 2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = np.where(den > 0, (c - r1 * r2) / np.sqrt(np.where(den > 0, den, 1)), np.nan)
+    return np.clip(p, -1, 1)
+
+
+def confound(zc, zr, dc, dr, db) -> dict:
+    """Descriptive confound check (R5), center vs center_rep at one step, on pairs effective in both whose
+    drift quantities are finite. Per layer: Spearman correlation of D across the two branches, and the same
+    with the rank of 1 - rho_B^2 (the parent's own drift in B) regressed out; Spearman of D_center with
+    1 - rho_B^2; the same two cross-branch correlations for decoupling U = 1 - partial correlation. Medians
+    over layers. Atrophy: parents not effective in a branch; per layer the overlap enrichment
+    |A_c & A_r| / (|A_c||A_r| / n), median over layers with both sets non-empty."""
+    ec, er = effective(zc), effective(zr)
+    uc, ur = (1 - drift_partial(d["rho_1"], d["rho_2"], d["c_12"]) for d in (dc, dr))
+    bdrift = 1 - np.clip(db["rho_1"], -1, 1) ** 2
+    m = ec & er & np.isfinite(bdrift) & np.isfinite(uc) & np.isfinite(ur)
+    out = {k: [] for k in ("D", "D_given_B", "Dc_vs_B", "U", "U_given_B", "atrophy_enrichment")}
+    for l in range(m.shape[0]):
+        k = m[l]
+        if k.sum() > 2:
+            Dc, Dr, B, Uc, Ur = zc["D"][l][k], zr["D"][l][k], bdrift[l][k], uc[l][k], ur[l][k]
+            out["D"].append(spearmanr(Dc, Dr).statistic)
+            out["D_given_B"].append(partial_spearman(Dc, Dr, B))
+            out["Dc_vs_B"].append(spearmanr(Dc, B).statistic)
+            out["U"].append(spearmanr(Uc, Ur).statistic)
+            out["U_given_B"].append(partial_spearman(Uc, Ur, B))
+        ac, ar = ~ec[l], ~er[l]
+        if ac.sum() * ar.sum() > 0:
+            out["atrophy_enrichment"].append(float((ac & ar).sum() / (ac.sum() * ar.sum() / ac.size)))
+    res = {f"spearman_{k}_layer_median": (float(np.median(v)) if v else None) for k, v in out.items()
+           if k != "atrophy_enrichment"}
+    res.update({"n": int(m.sum()), "n_atrophied": [int((~ec).sum()), int((~er).sum())],
+                "atrophy_enrichment_layer_median": float(np.median(out["atrophy_enrichment"]))
+                if out["atrophy_enrichment"] else None})
+    return res
 
 
 def drift_summary(dz, eff: np.ndarray, dz_b) -> dict:
@@ -96,19 +173,19 @@ def drift_summary(dz, eff: np.ndarray, dz_b) -> dict:
     and the partial correlation of the two copies' drift; the D > 0.2 share observed and predicted by
     independent drift (1 - rho_1 rho_2 > 0.2). B (dz_b): the same parents' own drift rho_B, and the share
     predicted if both copies drifted independently as much as an unsplit neuron (1 - rho_B^2 > 0.2)."""
-    r1, r2, c = dz["rho_1"], dz["rho_2"], dz["c_12"]
-    m = eff & np.isfinite(r1) & np.isfinite(r2) & np.isfinite(c)
-    r1, r2, c = r1[m], r2[m], c[m]
+    m = eff & np.isfinite(dz["rho_1"]) & np.isfinite(dz["rho_2"]) & np.isfinite(dz["c_12"])
+    r1, r2, c = (np.clip(dz[k][m], -1, 1) for k in ("rho_1", "rho_2", "c_12"))
     prod = r1 * r2
-    with np.errstate(invalid="ignore", divide="ignore"):
-        partial = (c - prod) / np.sqrt((1 - r1 ** 2) * (1 - r2 ** 2))
-    out = {"n": int(m.sum()), "median_rho_1": float(np.median(r1)), "median_rho_2": float(np.median(r2)),
+    partial = drift_partial(r1, r2, c)
+    out = {"n": int(m.sum()), "n_partial": int(np.isfinite(partial).sum()),
+           "median_rho_1": float(np.median(r1)), "median_rho_2": float(np.median(r2)),
            "median_c_12": float(np.median(c)), "median_rho1_rho2": float(np.median(prod)),
-           "median_partial": float(np.nanmedian(partial)), "frac_D_gt_0.2": float(np.mean(1 - c > D_HI)),
+           "median_partial": float(np.nanmedian(partial)) if np.isfinite(partial).any() else None,
+           "frac_D_gt_0.2": float(np.mean(1 - c > D_HI)),
            "frac_indep_pred_gt_0.2": float(np.mean(1 - prod > D_HI)), "median_rho_B": None, "frac_B_pred_gt_0.2": None}
     if dz_b is not None:
         rb = dz_b["rho_1"][m]
-        rb = rb[np.isfinite(rb)]
+        rb = np.clip(rb[np.isfinite(rb)], -1, 1)
         out["median_rho_B"] = float(np.median(rb))
         out["frac_B_pred_gt_0.2"] = float(np.mean(1 - rb ** 2 > D_HI))
     return out
@@ -142,28 +219,35 @@ def main() -> None:
                 seed["V1"][probe] = {"frac_D_gt_0.2": frac, "holds": None if frac is None else bool(frac < 0.01)}
             if zc is not None and zr is not None:
                 med, per_layer = v2_enrichment(zc, zr)
+                ceil = compare(zc, zr)["enrichment_ceiling_median"]
                 seed["V2"][probe] = {"median_enrichment": med, "per_layer": per_layer,
-                                     "holds": None if med is None else bool(med < 2),
-                                     "ceiling_median": compare(zc, zr)["enrichment_ceiling_median"]}
+                                     "holds": None if med is None else bool(med < 2), "ceiling_median": ceil,
+                                     "degenerate": None if ceil is None else bool(ceil < 2)}
         drift = sd / "drift"
         if drift.exists():
-            probe = args.probes[0]
-            seed["drift"] = {}
-            for b in ("center", "center_rep"):
-                per = {}
+            seed["drift"], seed["confound"] = {}, {}
+            for probe in args.probes:
+                seed["drift"][probe] = {}
+                for b in ("center", "center_rep"):
+                    per = {}
+                    for s in steps:
+                        dz, zd = load(drift, b, s, probe), load(div, b, s, probe)
+                        if dz is not None and zd is not None:
+                            per[s] = drift_summary(dz, effective(zd), load(drift, "B", s, probe))
+                    seed["drift"][probe][b] = per
+                conf = {}
                 for s in steps:
-                    f, fb = (drift / f"{b}__step{s:06d}__{probe}.npz"), (drift / f"B__step{s:06d}__{probe}.npz")
-                    zd = load(div, b, s, probe)
-                    if f.exists() and zd is not None:
-                        per[s] = drift_summary(np.load(f), effective(zd), np.load(fb) if fb.exists() else None)
-                seed["drift"][b] = per
+                    zs = [load(div, "center", s, probe), load(div, "center_rep", s, probe)]
+                    ds = [load(drift, b, s, probe) for b in ("center", "center_rep", "B")]
+                    if all(x is not None for x in zs + ds):
+                        conf[s] = confound(*zs, *ds)
+                seed["confound"][probe] = conf
         rep["seeds"][sd.name] = seed
     dp = args.probes[0]
     for cond in ("V1", "V2"):
         h = [s[cond].get(dp, {}).get("holds") for s in rep["seeds"].values()]
-        h = [x for x in h if x is not None]
-        rep[f"{cond}_decision"] = ("inputs missing" if len(h) < 2 else
-                                   "veto" if all(h) else "third seed needed" if any(h) else "no veto")
+        rep[f"{cond}_decision"] = seed_rule([x for x in h if x is not None])
+    rep["V2_degenerate_seeds"] = [n for n, s in rep["seeds"].items() if s["V2"].get(dp, {}).get("degenerate")]
     (args.runs / "p0b_report.json").write_text(json.dumps(rep, indent=1))
     (args.runs / "p0b_report.md").write_text(render(rep))
     print(render(rep))
@@ -172,42 +256,59 @@ def main() -> None:
 def render(r: dict) -> str:
     f = lambda x, p=3: "—" if x is None else (f"{x:.{p}f}" if isinstance(x, float) else str(x))
     L = ["# Phase 0b：副本对分化与否决条件", "", "由 scripts/analyze_p0b.py 从 p0b_report.json 生成。判定探针："
-         + r["decision_probe"] + "。", "", f"- V1 判定：{r['V1_decision']}", f"- V2 判定：{r['V2_decision']}", ""]
+         + r["decision_probe"] + "。", "", f"- V1 判定：{r['V1_decision']}", f"- V2 判定：{r['V2_decision']}",
+         f"- V2 退化（富集倍数上限的层间中位数 < 2，V2 必然成立；不改判定）的种子：{', '.join(r.get('V2_degenerate_seeds', [])) or '无'}",
+         "", "以下跨对相关均为层内计算、取层间中位数。", ""]
     for name, s in r["seeds"].items():
         L.append(f"## {name}")
         for probe, v in s["V1"].items():
             L.append(f"- V1（{probe}）：D>0.2 的有效对比例 {f(v['frac_D_gt_0.2'], 4)}，成立：{v['holds']}")
         for probe, v in s["V2"].items():
             L.append(f"- V2（{probe}）：富集倍数层间中位数 {f(v['median_enrichment'], 2)}，成立：{v['holds']}；"
-                     f"该比值可能的上限（层间中位数）{f(v.get('ceiling_median'), 2)}")
+                     f"该比值可能的上限（层间中位数）{f(v.get('ceiling_median'), 2)}；退化：{v.get('degenerate')}")
         for probe, d in s.get("compare_with_center", {}).items():
             L += ["", f"**描述（不改判定）：各分支与 center 的比较，{probe}**", "",
-                  "| 分支 | step | 共同有效对 | D>0.2 比例（center / 分支） | 富集倍数中位数 | 其上限 | 层内 Spearman 中位数 | 合并 Spearman |",
-                  "|---|---:|---:|---|---:|---:|---:|---:|"]
+                  "| 分支 | step | 共同有效对 | D>0.2 比例（center / 分支） | 富集倍数中位数 | 其上限 | 层内 Spearman 中位数 |",
+                  "|---|---:|---:|---|---:|---:|---:|"]
             for b, per in d.items():
                 for st, x in per.items():
                     fr = x["frac_D_gt_0.2"]
                     L.append(f"| {b} | {st} | {x['n_mother']:,} | {f(fr[0], 4)} / {f(fr[1], 4)} | "
                              f"{f(x['enrichment_median'], 2)} | {f(x['enrichment_ceiling_median'], 2)} | "
-                             f"{f(x['spearman_layer_median'])} | {f(x['spearman_pooled'])} |")
-        if s.get("drift"):
-            L += ["", f"**描述（不改判定）：漂移对照，{r['decision_probe']}，center 的有效对**（ρ₁、ρ₂：两副本各自与扩容时母体的相关；"
-                  "c₁₂：两副本之间的相关，D = 1 − c₁₂；独立漂移时 c₁₂ = ρ₁ρ₂；ρ_B：B 组同一母体神经元自身的漂移）", "",
+                             f"{f(x['spearman_layer_median'])} |")
+        for probe, dd in s.get("drift", {}).items():
+            if not any(dd.values()):
+                continue
+            L += ["", f"**描述（不改判定）：漂移对照，{probe}，各分支自身的有效对**（ρ₁、ρ₂：两副本各自与扩容时母体的相关；"
+                  "c₁₂：两副本之间的相关，D = 1 − c₁₂；独立漂移时 c₁₂ = ρ₁ρ₂；偏相关 = (c₁₂ − ρ₁ρ₂) / √((1 − ρ₁²)(1 − ρ₂²))，"
+                  "解耦度 U = 1 − 偏相关；ρ_B：B 组同一母体神经元自身的漂移）", "",
                   "| 分支 | step | 对数 | ρ₁ / ρ₂ 中位数 | c₁₂ 中位数 | ρ₁ρ₂ 中位数 | 偏相关中位数 | D>0.2 比例：实测 / 独立漂移预测 / 按 B 漂移预测 | ρ_B 中位数 |",
                   "|---|---:|---:|---|---:|---:|---:|---|---:|"]
-            for b, per in s["drift"].items():
+            for b, per in dd.items():
                 for st, x in per.items():
                     L.append(f"| {b} | {st} | {x['n']:,} | {f(x['median_rho_1'])} / {f(x['median_rho_2'])} | "
                              f"{f(x['median_c_12'])} | {f(x['median_rho1_rho2'])} | {f(x['median_partial'])} | "
                              f"{f(x['frac_D_gt_0.2'], 4)} / {f(x['frac_indep_pred_gt_0.2'], 4)} / {f(x['frac_B_pred_gt_0.2'], 4)} | "
                              f"{f(x['median_rho_B'])} |")
+        for probe, cc in s.get("confound", {}).items():
+            if not cc:
+                continue
+            L += ["", f"**描述（不改判定）：混淆检验，{probe}，center 与 center_rep 的共同有效对**（B 漂移 = 1 − ρ_B²；"
+                  "控制 = 两边的秩各自对 B 漂移的秩回归后取残差相关；萎缩 = 母体在该分支不是有效对）", "",
+                  "| step | 对数 | D 跨分支 Spearman | 控制 B 漂移后 | D_center 与 B 漂移的 Spearman | U 跨分支 Spearman | 控制 B 漂移后 | 萎缩数 center / rep | 萎缩重叠富集倍数 |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---|---:|"]
+            for st, x in cc.items():
+                L.append(f"| {st} | {x['n']:,} | {f(x['spearman_D_layer_median'])} | {f(x['spearman_D_given_B_layer_median'])} | "
+                         f"{f(x['spearman_Dc_vs_B_layer_median'])} | {f(x['spearman_U_layer_median'])} | "
+                         f"{f(x['spearman_U_given_B_layer_median'])} | {x['n_atrophied'][0]:,} / {x['n_atrophied'][1]:,} | "
+                         f"{f(x['atrophy_enrichment_layer_median'], 1)} |")
         for probe, d in s["describe"].items():
-            L += ["", f"**{probe}**", "", "| 分支 | step | 有效对 / 全部 | D>0.2 比例 | D 中位数 | 分半 Spearman |",
+            L += ["", f"**{probe}**", "", "| 分支 | step | 有效对 / 全部 | D>0.2 比例 | D 中位数 | 分半 Spearman（层内中位数） |",
                   "|---|---:|---|---:|---:|---:|"]
             for b, per in d.items():
                 for st, x in per.items():
                     L.append(f"| {b} | {st} | {x['n_effective']:,} / {x['n_pairs']:,} | {f(x['frac_D_gt_0.2'], 4)} | "
-                             f"{f(x['median_D'], 4)} | {f(x['split_half_spearman'])} |")
+                             f"{f(x['median_D'], 4)} | {f(x.get('split_half_spearman_layer_median'))} |")
         L.append("")
     return "\n".join(L) + "\n"
 

@@ -97,6 +97,9 @@ def main() -> None:
     dev = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     probes = {p.stem: dict(np.load(p)) for p in args.probes}
     for ck in args.ckpts:
+        if not ck.exists():
+            print(json.dumps({"missing": str(ck)}), flush=True)
+            continue
         model = None
         for pname, probe in probes.items():
             f = args.out / f"{ck.parent.name}__{ck.stem}__{pname}.npz"
