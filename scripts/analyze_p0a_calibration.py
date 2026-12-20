@@ -5,6 +5,8 @@ Reads, from --runs (default /global/scratch/users/cubhe/emergence/runs/p0a_roset
   full/match_step{S}/matches.npz            10M-token cross-seed matching (item 1)
   perm_exact_100k/step{S}/{real,global_s*,within_token_s*}/matches.npz   exact nulls, item 1a(2)
   pair_track/step{S}/pair_track.npz         token share tau of each pair, item 1a(3) [optional]
+  ref_probe/match_step{S}/matches.npz       matching on the reference-rule probe, item 1a(4) [optional;
+                                            robustness report only, not used by the verdict]
 Writes calibration.json and calibration.md into --runs. Sections whose inputs are missing are skipped,
 and the verdict on criterion H0a-1'' is given only when all of its inputs exist.
 
@@ -19,6 +21,9 @@ import numpy as np
 
 STEPS = [0, 1000, 10000, 25000, 143000]
 THETAS = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+REF_STEPS = [0, 1000, 10000, 143000]
+# Rosetta counts of the original paper for Pythia-410M (Table 4; appendix C.4 of the arXiv HTML version)
+PAPER_COUNTS = {0: 106, 1000: 9770, 10000: 3787, 143000: 5178}
 
 
 def load(path: Path):
@@ -61,7 +66,7 @@ def main() -> None:
     ap.add_argument("--theta", type=float, default=0.2)
     ap.add_argument("--probe", type=Path, default=Path("/global/scratch/users/cubhe/emergence/data/probe_pile_val_10M.npz"))
     args = ap.parse_args()
-    rep = {"theta": args.theta, "full": {}, "perm_exact": {}, "tau": {}, "verdict": None}
+    rep = {"theta": args.theta, "full": {}, "perm_exact": {}, "tau": {}, "ref_probe": {}, "verdict": None}
 
     for s in STEPS:
         m = load(args.runs / f"full/match_step{s}/matches.npz")
@@ -103,6 +108,12 @@ def main() -> None:
             rep["tau"][s] = {"median_tau_own_pairs": float(np.nanmedian(z["tau"][sel])), "n": int(sel.sum()),
                              "median_tau_corr_ge_theta": float(np.nanmedian(z["tau"][hi])) if hi.any() else None,
                              "n_corr_ge_theta": int(hi.sum())}
+
+    for s in REF_STEPS:
+        m = load(args.runs / f"ref_probe/match_step{s}/matches.npz")
+        if m is not None:
+            summ = json.loads((args.runs / f"ref_probe/match_step{s}/summary.json").read_text())
+            rep["ref_probe"][s] = decompose(m) | {"n_tokens": summ.get("n_tokens")}
 
     rep["verdict"] = verdict(rep, args.theta)
     (args.runs / "calibration.json").write_text(json.dumps(rep, indent=1))
@@ -179,6 +190,21 @@ def render(rep: dict) -> str:
         for s, t in rep["tau"].items():
             hi = "–" if t["median_tau_corr_ge_theta"] is None else f"{t['median_tau_corr_ge_theta']:.3f}"
             L.append(f"| {s} | {t['n']:,} | {t['median_tau_own_pairs']:.3f} | {t['n_corr_ge_theta']:,} | {hi} |")
+    if rep["ref_probe"]:
+        key = f"{rep['theta']:.1f}"
+        L += ["", "**Reference-rule probe (item 1a(4); robustness only, not part of the verdict).** Pairs with corr "
+              ">= theta on the reference-rule probe, next to the main probe (full 10M-token matching) and the paper.", "",
+              "| step | ref tokens | " + " | ".join(f">= {t:.1f}" for t in THETAS) + " | main probe, all pairs | paper |",
+              "|---:|---:|" + "---:|" * (len(THETAS) + 2)]
+        for s, d in rep["ref_probe"].items():
+            main = rep["full"].get(s, {}).get("n_pairs")
+            L.append(f"| {s} | {d['n_tokens']:,} | " + " | ".join(f"{d['n_theta'][f'{t:.1f}']:,}" for t in THETAS)
+                     + f" | {'–' if main is None else f'{main:,}'} | {PAPER_COUNTS[s]:,} |")
+        if all(s in rep["ref_probe"] for s in (1000, 10000)):
+            h_ref = rep["ref_probe"][1000]["n_theta"][key] - rep["ref_probe"][10000]["n_theta"][key]
+            h_main = rep["full"][1000]["n_theta"][key] - rep["full"][10000]["n_theta"][key]
+            L += ["", f"Peak height N_{key}(1000) - N_{key}(10000) on 10M tokens: reference-rule probe {h_ref:,}, "
+                  f"main probe {h_main:,}."]
     L += ["", f"**Criterion H0a-1'' (theta = {rep['theta']}).** " + json.dumps(rep["verdict"], ensure_ascii=False)]
     return "\n".join(L) + "\n"
 

@@ -89,6 +89,31 @@ def describe(z) -> dict:
             "split_half_spearman": None if rel is None else float(rel)}
 
 
+def drift_summary(dz, eff: np.ndarray, dz_b) -> dict:
+    """Descriptive drift control (scripts/p0b_drift.py), not part of V1 / V2. On the effective pairs of a
+    split branch (eff, from its divergence file at the same step): medians of rho_1, rho_2 (each copy vs the
+    parent at the growth step), c_12 (copy vs copy; D = 1 - c_12), rho_1 rho_2 (c_12 under independent drift)
+    and the partial correlation of the two copies' drift; the D > 0.2 share observed and predicted by
+    independent drift (1 - rho_1 rho_2 > 0.2). B (dz_b): the same parents' own drift rho_B, and the share
+    predicted if both copies drifted independently as much as an unsplit neuron (1 - rho_B^2 > 0.2)."""
+    r1, r2, c = dz["rho_1"], dz["rho_2"], dz["c_12"]
+    m = eff & np.isfinite(r1) & np.isfinite(r2) & np.isfinite(c)
+    r1, r2, c = r1[m], r2[m], c[m]
+    prod = r1 * r2
+    with np.errstate(invalid="ignore", divide="ignore"):
+        partial = (c - prod) / np.sqrt((1 - r1 ** 2) * (1 - r2 ** 2))
+    out = {"n": int(m.sum()), "median_rho_1": float(np.median(r1)), "median_rho_2": float(np.median(r2)),
+           "median_c_12": float(np.median(c)), "median_rho1_rho2": float(np.median(prod)),
+           "median_partial": float(np.nanmedian(partial)), "frac_D_gt_0.2": float(np.mean(1 - c > D_HI)),
+           "frac_indep_pred_gt_0.2": float(np.mean(1 - prod > D_HI)), "median_rho_B": None, "frac_B_pred_gt_0.2": None}
+    if dz_b is not None:
+        rb = dz_b["rho_1"][m]
+        rb = rb[np.isfinite(rb)]
+        out["median_rho_B"] = float(np.median(rb))
+        out["frac_B_pred_gt_0.2"] = float(np.mean(1 - rb ** 2 > D_HI))
+    return out
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs", type=Path, default=Path("/global/scratch/users/cubhe/emergence/runs/p0b"))
@@ -120,6 +145,18 @@ def main() -> None:
                 seed["V2"][probe] = {"median_enrichment": med, "per_layer": per_layer,
                                      "holds": None if med is None else bool(med < 2),
                                      "ceiling_median": compare(zc, zr)["enrichment_ceiling_median"]}
+        drift = sd / "drift"
+        if drift.exists():
+            probe = args.probes[0]
+            seed["drift"] = {}
+            for b in ("center", "center_rep"):
+                per = {}
+                for s in steps:
+                    f, fb = (drift / f"{b}__step{s:06d}__{probe}.npz"), (drift / f"B__step{s:06d}__{probe}.npz")
+                    zd = load(div, b, s, probe)
+                    if f.exists() and zd is not None:
+                        per[s] = drift_summary(np.load(f), effective(zd), np.load(fb) if fb.exists() else None)
+                seed["drift"][b] = per
         rep["seeds"][sd.name] = seed
     dp = args.probes[0]
     for cond in ("V1", "V2"):
@@ -153,6 +190,17 @@ def render(r: dict) -> str:
                     L.append(f"| {b} | {st} | {x['n_mother']:,} | {f(fr[0], 4)} / {f(fr[1], 4)} | "
                              f"{f(x['enrichment_median'], 2)} | {f(x['enrichment_ceiling_median'], 2)} | "
                              f"{f(x['spearman_layer_median'])} | {f(x['spearman_pooled'])} |")
+        if s.get("drift"):
+            L += ["", f"**描述（不改判定）：漂移对照，{r['decision_probe']}，center 的有效对**（ρ₁、ρ₂：两副本各自与扩容时母体的相关；"
+                  "c₁₂：两副本之间的相关，D = 1 − c₁₂；独立漂移时 c₁₂ = ρ₁ρ₂；ρ_B：B 组同一母体神经元自身的漂移）", "",
+                  "| 分支 | step | 对数 | ρ₁ / ρ₂ 中位数 | c₁₂ 中位数 | ρ₁ρ₂ 中位数 | 偏相关中位数 | D>0.2 比例：实测 / 独立漂移预测 / 按 B 漂移预测 | ρ_B 中位数 |",
+                  "|---|---:|---:|---|---:|---:|---:|---|---:|"]
+            for b, per in s["drift"].items():
+                for st, x in per.items():
+                    L.append(f"| {b} | {st} | {x['n']:,} | {f(x['median_rho_1'])} / {f(x['median_rho_2'])} | "
+                             f"{f(x['median_c_12'])} | {f(x['median_rho1_rho2'])} | {f(x['median_partial'])} | "
+                             f"{f(x['frac_D_gt_0.2'], 4)} / {f(x['frac_indep_pred_gt_0.2'], 4)} / {f(x['frac_B_pred_gt_0.2'], 4)} | "
+                             f"{f(x['median_rho_B'])} |")
         for probe, d in s["describe"].items():
             L += ["", f"**{probe}**", "", "| 分支 | step | 有效对 / 全部 | D>0.2 比例 | D 中位数 | 分半 Spearman |",
                   "|---|---:|---|---:|---:|---:|"]
