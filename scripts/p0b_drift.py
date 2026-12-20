@@ -2,10 +2,11 @@
 """Phase 0b, descriptive drift control (not part of V1 / V2): is copy-pair divergence more than each copy's own drift?
 
 For each branch checkpoint, every FFN neuron j of the parent (the trunk at the growth step, step 4,578) is
-paired with neuron j of the branch (B: the same neuron; A: copy 1) and, for split checkpoints, with
-neuron j + n (copy 2). Over the probe tokens it accumulates the paired moments (src/emergence/divergence.py)
-and reports, per (layer, j):
-  rho_1 = Corr(parent_j at the growth step, copy 1 at t), rho_2 = the same for copy 2 (split only),
+paired with neuron j of the branch (B: the same neuron; A: copy 1; E / E': old neuron j, column j of the
+first FFN block) and, for split checkpoints, with neuron j + n (copy 2). In E / E' the new neurons (second
+block) have no parent and are not measured, so rho_1 there is rho_old, defined as rho_B is in B. Over the
+probe tokens it accumulates the paired moments (src/emergence/divergence.py) and reports, per (layer, j):
+  rho_1 = Corr(parent_j at the growth step, copy 1 / neuron j at t), rho_2 = the same for copy 2 (split only),
   c_12  = Corr(copy 1, copy 2) at t (split only; 1 - c_12 is D).
 Under independent drift (a_c = rho_c p + sqrt(1 - rho_c^2) e_c with e_1, e_2 uncorrelated with p and with
 each other) c_12 = rho_1 rho_2; the partial correlation (c_12 - rho_1 rho_2) / sqrt((1 - rho_1^2)(1 - rho_2^2))
@@ -33,9 +34,13 @@ from p0b_divergence import hidden_activations, load_model  # noqa: E402
 @torch.no_grad()
 def measure(parent, child, probe: dict, num_tokens: int, batch_size: int, device: torch.device) -> dict:
     n = parent.blocks[0].ffn.width
-    split = child.blocks[0].ffn.width == 2 * n and len(child.blocks[0].ffn.up_w) == 1
-    if not split and child.blocks[0].ffn.width != n:
-        raise SystemExit("expects an unsplit (B) or a split (A) checkpoint of the parent's width")
+    blocks = [[w.shape[0] for w in blk.ffn.up_w] for blk in child.blocks]
+    split = all(b == [2 * n] for b in blocks)
+    # E / E' (grow.expand): the old neurons keep block 0, i.e. columns 0..n-1 of the concatenated activations,
+    # and the new ones are appended as block 1; old j is then paired with parent j exactly as in B
+    expanded = all(len(b) == 2 and b[0] == n for b in blocks)
+    if not (split or expanded or all(b == [n] for b in blocks)):
+        raise SystemExit("expects an unsplit (B), a split (A) or an expanded (E / E') checkpoint of the parent's width")
     acc = {k: [CopyPairMoments(n, device) for _ in parent.blocks] for k in (("p1", "p2", "12") if split else ("p1",))}
     lengths = probe["lengths"]
     n_seq = min(len(lengths), int(np.searchsorted(np.cumsum(lengths), num_tokens)) + 1)

@@ -1,4 +1,5 @@
 """CPU-only synthetic fixtures for the Phase 0b prediction pipeline."""
+import argparse
 import hashlib
 import json
 import os
@@ -100,7 +101,10 @@ def test_score_matches_reference(widths, zero):
         np.testing.assert_allclose(loss, np.log(logits.shape[-1]), rtol=1e-5)
 
 
-def test_synthetic_run(tmp_path, monkeypatch):
+def _synthetic_tree(tmp_path, monkeypatch, ckpt_steps=(1, 2), n_tokens=640):
+    """Tiny seed-1 run tree; growth happens at step 1 (STEPS[0]), later steps are plain branch saves.
+
+    Returns the data signature and the last checkpoint written (E_prime at ckpt_steps[-1])."""
     cfg = ModelConfig(vocab_size=17, d_model=8, n_heads=2, n_layers=1, ctx=4, d_ff=8)
     monkeypatch.setattr(gs, "CFG", cfg)
     monkeypatch.setattr(gs, "STEPS", (1, 2))
@@ -113,8 +117,9 @@ def test_synthetic_run(tmp_path, monkeypatch):
              lengths=np.array([4, 4], np.int32), doc_id=["a", "b"])
     monkeypatch.setattr(gs, "PROBE_SHA256", gs.sha256(probe))
     train = data / "train/train.bin"
-    np.ones(640, dtype=np.uint16).tofile(train)
-    sig = dict(files=[[train.name, 1280]], batch=64, micro_batch=16, deterministic=True, data_seed=101)
+    np.ones(n_tokens, dtype=np.uint16).tofile(train)
+    sig = dict(files=[[train.name, 2 * n_tokens]], batch=64, micro_batch=16, deterministic=True,
+               data_seed=101)
     run = tmp_path / "runs/p0b/seed1"
     trunk = run / "trunk/step000001.pt"
     oc = gs.OptimConfig(lr=0.002).to_dict()
@@ -125,8 +130,8 @@ def test_synthetic_run(tmp_path, monkeypatch):
         model_cfg = cfg.to_dict() | dict(ffn_blocks=[widths])
         model = Transformer(ModelConfig(**model_cfg))
         model.init_weights(torch.Generator().manual_seed(noise))
-        for step in (1, 2):
-            path = run / branch / "step000002.pt"
+        for step in ckpt_steps:
+            path = run / branch / f"step{step:06d}.pt"
             if step == 1:
                 path = trunk if branch == "B" else run / branch / "grown_step000001.pt"
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,6 +143,11 @@ def test_synthetic_run(tmp_path, monkeypatch):
             ck = dict(args=args, model_cfg=model_cfg, model=model.state_dict(),
                       extra={"data": sig}, optim_cfg=oc, step=step)
             torch.save(ck, path)
+    return sig, ck
+
+
+def test_synthetic_run(tmp_path, monkeypatch):
+    sig, ck = _synthetic_tree(tmp_path, monkeypatch)
     out = tmp_path / "scores"
     gs.run(tmp_path, out, 1, torch.device("cpu"))
     meta = json.loads((out / "meta.json").read_text())
@@ -155,3 +165,59 @@ def test_synthetic_run(tmp_path, monkeypatch):
         gs.check_checkpoint(ck, tmp_path, 1, "E_prime", 2, sig | {"data_seed": 100})
     with pytest.raises(ValueError, match="training argument"):
         gs.check_checkpoint(ck, tmp_path, 1, "E", 2, sig)
+
+
+def test_parse_steps():
+    assert gs.parse_steps("7630,12207") == (7630, 12207)
+    assert gs.parse_steps(" 4578, 7630 ") == (4578, 7630)
+    assert gs.parse_steps("12207") == (12207,)
+    for bad in ("", "7630,", "a,1", "1.5", "0,5", "-1", "12207,7630", "7630,7630"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            gs.parse_steps(bad)
+
+
+def _main_steps(monkeypatch, *extra):
+    """Run main() up to run() on a CPU-only host and return the steps it would score."""
+    got = {}
+    monkeypatch.setattr(gs, "run", lambda root, out, seed, device, steps: got.update(steps=steps))
+    monkeypatch.setattr(gs.torch.cuda, "is_available", lambda: True)
+    monkeypatch.delenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", raising=False)
+    # main() flips these process-wide flags; restore them for the other tests.
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", torch.backends.cuda.matmul.allow_tf32)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", torch.backends.cudnn.allow_tf32)
+    monkeypatch.setattr(sys, "argv", ["p0b_gain_scores.py", "--seed", "0", "--out", "x", *extra])
+    gs.main()
+    return got["steps"]
+
+
+def test_main_steps_default_and_override(monkeypatch):
+    assert gs.STEPS == (4578, 5341, 10682, 15259)
+    assert _main_steps(monkeypatch) == gs.STEPS
+    assert _main_steps(monkeypatch, "--steps", "7630,12207") == (7630, 12207)
+    with pytest.raises(SystemExit):
+        _main_steps(monkeypatch, "--steps", "12207,7630")
+
+
+def test_synthetic_run_extra_steps(tmp_path, monkeypatch):
+    """Scoring saved steps other than STEPS: same docs and same per-step results, no grown files."""
+    sig, ck = _synthetic_tree(tmp_path, monkeypatch, ckpt_steps=(1, 2, 3), n_tokens=960)
+    with pytest.raises(FileNotFoundError, match="step000004"):
+        gs.run(tmp_path, tmp_path / "missing", 1, torch.device("cpu"), steps=(2, 4))
+    assert not (tmp_path / "missing").exists()
+    ref, out = tmp_path / "ref", tmp_path / "extra"
+    gs.run(tmp_path, ref, 1, torch.device("cpu"))
+    gs.run(tmp_path, out, 1, torch.device("cpu"), steps=(2, 3))
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["steps"] == [2, 3]
+    assert meta["targets_seen"] == {"2": 512, "3": 768}
+    assert sorted(meta["outputs"]) == ["docs.npz", "step000002.npz", "step000003.npz"]
+    assert not (out / "step000001.npz").exists()
+    assert len(meta["checkpoints"]) == 10
+    assert not any("grown_" in p or "/trunk/" in p for p in meta["checkpoints"])
+    assert {c["step"] for c in meta["checkpoints"].values()} == {2, 3}
+    for name in ("docs.npz", "step000002.npz"):
+        assert meta["outputs"][name] == json.loads((ref / "meta.json").read_text())["outputs"][name]
+    with np.load(out / "step000003.npz") as z:
+        assert z["freq"][1] == 768
+        for branch in gs.BRANCHES:
+            assert z[f"{branch}_loss"].shape == z[f"{branch}_hit"].shape == (2, 2)

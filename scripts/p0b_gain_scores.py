@@ -99,6 +99,8 @@ def training_frequencies(paths, steps, seed, batch, ctx, vocab_size, read_rows=8
 
 
 def checkpoint_path(root, seed, branch, step):
+    # STEPS[0] is the growth step of the training recipe, not "the first scored step": it stays
+    # fixed when --steps scores other saved steps, so only step 4578 maps to the grown/trunk files.
     run = root / "runs/p0b" / f"seed{seed}"
     name = f"step{step:06d}.pt"
     if step == STEPS[0]:
@@ -159,8 +161,16 @@ def score(model, tokens, batch=32, head_rows=2048):
     return loss.cpu().numpy(), hit.cpu().numpy()
 
 
-def run(root, out, seed, device):
+def run(root, out, seed, device, steps=None):
+    # Resolve the default at call time (not as a default argument) so the scored steps follow STEPS.
+    steps = STEPS if steps is None else tuple(steps)
     start = time.monotonic()
+    # A mistyped --steps would otherwise fail only after the training-shard pass and leave a
+    # partial `out` behind, which blocks re-running with the same --out.
+    missing = [str(p) for p in (checkpoint_path(root, seed, b, s) for s in steps for b in BRANCHES)
+               if not p.is_file()]
+    if missing:
+        raise FileNotFoundError(f"missing checkpoints: {missing}")
     out.mkdir(parents=True, exist_ok=False)
     data = root / "data/fineweb_edu_neox"
     probe = data / "probe_fineweb_edu_10M.npz"
@@ -168,7 +178,7 @@ def run(root, out, seed, device):
     signature = dict(data_seed=100 + seed, batch=64, micro_batch=16, deterministic=True,
                      files=[[f.name, f.stat().st_size] for f in files])
     meta = dict(version=1, seed=seed, data_seed=100 + seed, n_docs=N_DOCS, prefix_len=PREFIX_LEN,
-                vocab_size=CFG.vocab_size, steps=STEPS, branches=BRANCHES, data_signature=signature,
+                vocab_size=CFG.vocab_size, steps=steps, branches=BRANCHES, data_signature=signature,
                 started_utc=datetime.now(timezone.utc).isoformat(), slurm_job_id=os.getenv("SLURM_JOB_ID"),
                 python=sys.version, torch=torch.__version__, numpy=np.__version__, cuda=torch.version.cuda,
                 device=torch.cuda.get_device_name() if device.type == "cuda" else "cpu",
@@ -187,10 +197,10 @@ def run(root, out, seed, device):
     save("docs.npz", docs)
     print(f"seed {seed}: counting targets and hashing {len(files)} training shards", flush=True)
     freq, meta["train_sha256"] = training_frequencies(
-        files, STEPS, signature["data_seed"], signature["batch"], CFG.ctx, CFG.vocab_size)
-    meta["targets_seen"] = dict(zip(map(str, STEPS), freq.sum(axis=1).tolist()))
+        files, steps, signature["data_seed"], signature["batch"], CFG.ctx, CFG.vocab_size)
+    meta["targets_seen"] = dict(zip(map(str, steps), freq.sum(axis=1).tolist()))
     print(f"seed {seed}: cumulative counts {meta['targets_seen']}", flush=True)
-    for step, counts in zip(STEPS, freq):
+    for step, counts in zip(steps, freq):
         arrays = dict(freq=counts)
         for branch in BRANCHES:
             path = checkpoint_path(root, seed, branch, step)
@@ -214,17 +224,30 @@ def run(root, out, seed, device):
     print(f"seed {seed}: complete in {meta['elapsed_seconds']:.1f}s", flush=True)
 
 
+def parse_steps(text):
+    """Comma-separated, strictly increasing positive steps (training_frequencies needs that order)."""
+    try:
+        steps = tuple(int(s) for s in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a comma-separated list of integers: {text!r}") from None
+    if steps[0] < 1 or any(a >= b for a, b in zip(steps, steps[1:])):
+        raise argparse.ArgumentTypeError(f"steps must be positive and strictly increasing: {text!r}")
+    return steps
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", type=Path, default=ROOT)
     ap.add_argument("--seed", required=True, type=int, choices=(0, 1))
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--steps", type=parse_steps, default=STEPS,
+                    help="comma-separated saved steps to score (default: %(default)s)")
     args = ap.parse_args()
     if not torch.cuda.is_available() or os.getenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
         raise RuntimeError("need CUDA without a TF32 override")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    run(args.root.resolve(), args.out, args.seed, torch.device("cuda"))
+    run(args.root.resolve(), args.out, args.seed, torch.device("cuda"), args.steps)
 
 
 if __name__ == "__main__":

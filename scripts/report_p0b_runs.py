@@ -5,6 +5,8 @@ Reads <runs>/gpu_checks/gpu_checks.json and <runs>/lr_select/lr*/log.jsonl; writ
 <runs>/lr_select/lr_select.json and a markdown report (docs/results/p0b_runs.md by default).
 Also summarizes the trunks and branches (<runs>/seed*/<run>/log.jsonl, seed*/growth_jump.json and the
 copy-pair D of the grown checkpoints in seed*/divergence/) into <runs>/p0b_runs.json and the same report.
+Logs are de-duplicated by step (a resumed run re-logs steps; the last record is kept), and the number of
+dropped records is reported.
 Rule (PLAN 2b, registered before the runs): the learning rate with the lowest eval_loss at step 1,000
 (first 64 batches of the FineWeb-Edu eval stream) is chosen; with any run missing step 1,000 no choice is made.
 """
@@ -26,8 +28,16 @@ MID_EVAL, LAST_EVAL = 10500, 15000          # eval steps mid-branch and at the e
 PROBE_NAMES = ("probe_fineweb_edu_10M", "probe_pile_val_10M")
 
 
-def read_log(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+def read_log(path: Path) -> tuple[list[dict], int]:
+    """Records of a training log, one per step in step order, and the number of duplicates dropped.
+
+    train.py appends to log.jsonl, so a run resumed from a checkpoint before its last logged step logs
+    those steps again; the last record of a step is the one from the run that went on, and is kept."""
+    recs = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    by_step = {}
+    for r in recs:
+        by_step[r["step"]] = r
+    return sorted(by_step.values(), key=lambda r: r["step"]), len(recs) - len(by_step)
 
 
 def main() -> None:
@@ -56,13 +66,13 @@ def main() -> None:
     for d in sorted((a.runs / "lr_select").glob("lr*")):
         if not (d / "log.jsonl").exists():
             continue
-        recs = read_log(d / "log.jsonl")
+        recs, n_dup = read_log(d / "log.jsonl")
         ev = {r["step"]: r["eval_loss"] for r in recs if "eval_loss" in r}
         sps = [r["sec_per_step"] for r in recs[2:] if "sec_per_step" in r]
         runs[d.name] = {"lr": float(d.name[2:]), "eval_loss": ev, "last_step": recs[-1]["step"] if recs else None,
                         "loss_last": recs[-1].get("loss") if recs else None,
                         "clipped_frac": (sum(bool(r.get("clipped")) for r in recs) / len(recs)) if recs else None,
-                        "sec_per_step_median": statistics.median(sps) if sps else None}
+                        "sec_per_step_median": statistics.median(sps) if sps else None, "n_dup_dropped": n_dup}
     complete = len(runs) == 3 and all(SELECT_STEP in r["eval_loss"] for r in runs.values())
     choice = min(runs.values(), key=lambda r: r["eval_loss"][SELECT_STEP])["lr"] if complete else None
     out = {"select_step": SELECT_STEP, "runs": runs, "complete": complete, "chosen_lr": choice}
@@ -77,10 +87,18 @@ def main() -> None:
         f = lambda x, p=4: "—" if x is None else f"{x:.{p}f}"
         lines.append(f"| {r['lr']:g} | {f(e.get(500))} | {f(e.get(SELECT_STEP))} | {f(r['loss_last'])} | "
                      f"{f(r['clipped_frac'], 2)} | {f(r['sec_per_step_median'], 3)} |")
-    lines += ["", f"选定：{choice:g}" if choice is not None else "尚未选定（运行未全部到第 1,000 步）。", ""]
+    lines += ["", f"选定：{choice:g}" if choice is not None else "尚未选定（运行未全部到第 1,000 步）。", "",
+              dedup_line({k: r["n_dup_dropped"] for k, r in runs.items()}), ""]
     lines += branch_runs(a.runs)
     a.out_md.write_text("\n".join(lines))
     print(json.dumps({"complete": complete, "chosen_lr": choice}))
+
+
+def dedup_line(n_dup: dict) -> str:
+    """Report line for read_log's step de-duplication: total dropped and the runs it came from."""
+    hit = ", ".join(f"{k} {v}" for k, v in n_dup.items() if v)
+    return ("日志按步去重（续跑会重复写日志，同一步保留最后一条）："
+            f"{len(n_dup)} 个日志共去掉 {sum(n_dup.values())} 条重复记录" + (f"（{hit}）。" if hit else "。"))
 
 
 def run_summary(recs: list[dict]) -> dict:
@@ -116,9 +134,9 @@ def branch_runs(runs: Path) -> list[str]:
     for sd in sorted(runs.glob("seed*")):
         seed = {"runs": {}, "growth_jump": None, "grown_D": {}}
         for d in sorted(p for p in sd.iterdir() if (p / "log.jsonl").exists()):
-            recs = read_log(d / "log.jsonl")
+            recs, n_dup = read_log(d / "log.jsonl")
             if recs:
-                seed["runs"][d.name] = run_summary(recs)
+                seed["runs"][d.name] = run_summary(recs) | {"n_dup_dropped": n_dup}
         gj = sd / "growth_jump.json"
         if gj.exists():
             seed["growth_jump"] = json.loads(gj.read_text())
@@ -141,6 +159,8 @@ def branch_runs(runs: Path) -> list[str]:
                      f"{f(e.get(MID_EVAL))} | {f(e.get(LAST_EVAL))} | {r['clipped_frac']:.3f} | "
                      f"{r['grad_norm_plain_median']:.3f} / {r['grad_norm_plain_max']:.3f} | {f(r['resid_max'], 3)} | "
                      f"{r['n_resid_gt_0.1']} | {f(r['sec_per_step_median'], 3)} |")
+    n_dup = {f"{s}/{k}": r["n_dup_dropped"] for s, seed in out.items() for k, r in seed["runs"].items()}
+    L += ["", dedup_line(n_dup)]
     L += ["", "**扩容即刻的跳变**（`scripts/p0b_growth_jump.py`）：扩容前（主干 step 4,578）与扩容后（grown 检查点）的"
           "评价损失（bf16 autocast，与训练相同），以及 fp32 logits 之差（前 2 个评价批）。B 不扩容，作为零对照。", "",
           "| 种子 | 分支 | FFN 块 | Δ eval 损失 | logits max abs | logits mean abs | ‖Δz‖/‖z‖ |", "|---|---|---|---:|---:|---:|---:|"]

@@ -12,10 +12,19 @@ Checkpoints: <out>/ckpt_latest.pt (rolling, every --ckpt-every steps and at exit
 <out>/step{t:06d}.pt for --save-steps. A run whose ckpt_latest.pt exists resumes from it. Otherwise
 --init-from loads a checkpoint (e.g. the trunk at the growth step), applies --grow, saves
 <out>/grown_step{t:06d}.pt, and trains on. Precision: bf16 autocast on CUDA, fp32 weights and optimizer.
+
+Run identity: the first launch stores extra["identity"] (seeds, model size, growth method and all its
+parameters, parent checkpoint path / step / size / SHA-256). A resume ignores --init-from and --grow and
+continues from ckpt_latest.pt, so a changed identity argument would silently relabel the old weights; it is
+refused instead. Arguments that may change between launches (stop step, intervals, ...) are appended to
+extra["resume_history"]. Log records carry statistics accumulated over every step since the previous
+record (steps, clipped steps, max gradient norm, max / min loss); the accumulators live in
+extra["clip_stats"] so that a resume continues them.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import time
@@ -86,6 +95,89 @@ def token_files(path: Path) -> list[Path]:
     if not files:
         raise SystemExit(f"no .bin files in {path}")
     return files
+
+
+# Arguments that fix what a run is: its starting weights and growth. Data and optimizer settings are checked
+# separately (signature, optim_cfg). All growth parameters count even when --grow does not use them, so that
+# the args saved in a checkpoint never disagree with the weights.
+IDENTITY_ARGS = ("init_seed", "data_seed", "vocab_size", "d_model", "n_layers", "n_heads", "d_ff", "width_mult", "ctx",
+                 "grow", "split_eps", "split_mode", "split_delta", "reset_moments", "noise_seed", "new_warmup_frac",
+                 "expand_keep_old_lr")
+PARENT_FIELDS = ("parent_step", "parent_size", "parent_sha256")
+# Arguments that may legitimately change between launches of one run; recorded per launch, not checked.
+RESUME_ARGS = ("out", "train_data", "eval_data", "eval_batches", "eval_every", "stop_step", "save_steps", "ckpt_every",
+               "log_every", "device")
+
+
+def parent_fingerprint(path: Path | None) -> dict:
+    """Step, size and SHA-256 of the checkpoint a branch starts from; {} when that file no longer exists.
+
+    The path alone does not identify the parent: a trunk re-run into the same directory has the same name
+    (and, with the same shapes, the same size)."""
+    if path is None:
+        return dict.fromkeys(PARENT_FIELDS)
+    if not path.exists():
+        return {}
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for buf in iter(lambda: f.read(1 << 24), b""):
+            h.update(buf)
+    step = torch.load(path, map_location="cpu", weights_only=False, mmap=True)["step"]   # mmap: reads the pickle only
+    return {"parent_step": int(step), "parent_size": path.stat().st_size, "parent_sha256": h.hexdigest()}
+
+
+def run_identity(args) -> dict:
+    """Identity fields given by the command line (the parent fingerprint is added by the caller)."""
+    ident = {k: getattr(args, k) for k in IDENTITY_ARGS}
+    ident["init_from"] = None if args.init_from is None else os.path.abspath(args.init_from)
+    return ident
+
+
+def identity_from_args(saved_args: dict, now: dict) -> tuple[dict, list[str]]:
+    """Identity of a checkpoint written before identities were stored, rebuilt from its saved args (all str, those
+    of its latest launch; types taken from the current identity). Returns (identity, fields not rebuilt)."""
+    ident, missing = {}, []
+    for k, v in now.items():
+        s = saved_args.get(k)
+        if s is None:
+            missing.append(k)
+        elif k == "init_from":
+            ident[k] = None if s == "None" else os.path.abspath(s)
+        elif isinstance(v, bool):                    # before int: bool is a subclass of int
+            ident[k] = s == "True"
+        else:
+            try:
+                ident[k] = type(v)(s)
+            except (TypeError, ValueError):
+                missing.append(k)
+    if "init_from" in ident and ident["init_from"] is None:
+        ident |= dict.fromkeys(PARENT_FIELDS)        # trained from scratch: no parent to identify
+    else:
+        missing += list(PARENT_FIELDS)               # step / size / hash of the parent were never saved
+    return ident, missing
+
+
+def new_window() -> dict:
+    return {"steps": 0, "n_clipped": 0, "max_grad_norm": float("-inf"), "max_loss": float("-inf"),
+            "min_loss": float("inf")}
+
+
+def new_clip_stats(step: int) -> dict:
+    """Accumulators since the last log record and since step (the launch that started counting)."""
+    return {"since_log": new_window(), "total": new_window() | {"since_step": step}}
+
+
+def accumulate(acc: dict, met: dict) -> None:
+    """Add one step's metrics. NaN propagates into max / min (x != x) so that a diverged step stays visible."""
+    g, loss = met["grad_norm"], met["loss"]
+    acc["steps"] += 1
+    acc["n_clipped"] += int(met["clipped"])
+    if g != g or g > acc["max_grad_norm"]:
+        acc["max_grad_norm"] = g
+    if loss != loss or loss > acc["max_loss"]:
+        acc["max_loss"] = loss
+    if loss != loss or loss < acc["min_loss"]:
+        acc["min_loss"] = loss
 
 
 def save(path: Path, model, opt, step: int, oc: OptimConfig, args_dict: dict, extra: dict | None = None) -> None:
@@ -230,14 +322,45 @@ def main(argv: list[str] | None = None) -> None:
         if ck["optim_cfg"] != cli_oc.to_dict():
             raise SystemExit(f"optimizer settings differ from {where}: saved {ck['optim_cfg']}, now {cli_oc.to_dict()}")
 
+    identity = run_identity(args)
+    launch = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+              **{k: args_dict[k] for k in RESUME_ARGS}}
+
+    def check_identity(ck: dict, where: Path, step: int) -> dict:
+        """Refuse to resume under another identity; return the identity entries to keep saving."""
+        saved = ck["extra"].get("identity")
+        meta = ck["extra"].get("identity_meta")
+        unchecked = []
+        if saved is None:                 # written before identities were stored: rebuild, never refuse for that alone
+            saved, unchecked = identity_from_args(ck.get("args") or {}, identity)
+            meta = {"source": "rebuilt from saved args", "at_step": step, "unchecked": unchecked}
+        now = identity | parent_fingerprint(args.init_from)
+        diff = [k for k in saved if k in now and saved[k] != now[k]]
+        if diff:
+            raise SystemExit(f"run identity differs from {where}: "
+                             + "; ".join(f"{k}: saved {saved[k]!r}, now {now[k]!r}" for k in diff)
+                             + " (resume with the original arguments, or use a new --out)")
+        unchecked = sorted(set(unchecked) | (set(saved) ^ set(now)))
+        if unchecked:
+            print(f"warning: identity fields not checked against {where}: {', '.join(unchecked)}", flush=True)
+        return {"identity": now | saved, "identity_meta": meta}
+
     extra = {"data": signature}
     if latest.exists():
         model, opt, step, oc, ck = load(latest, device)
         check_signature(ck, latest)
+        extra |= check_identity(ck, latest, step)
+        history = list(ck["extra"].get("resume_history", []))
+        extra["resume_history"] = history + [launch | {"kind": "resume", "at_step": step}]
+        # old checkpoints have no accumulators: count from here (total.since_step says from where)
+        extra["clip_stats"] = ck["extra"].get("clip_stats") or new_clip_stats(step)
         print(f"resumed {latest} at step {step}", flush=True)
     elif args.init_from is not None:
         model, opt, step, oc, ck = load(args.init_from, device)
         check_signature(ck, args.init_from)
+        extra |= {"identity": identity | parent_fingerprint(args.init_from),
+                  "identity_meta": {"source": "first launch", "at_step": step},
+                  "resume_history": [launch | {"kind": "branch", "at_step": step}], "clip_stats": new_clip_stats(step)}
         opt = apply_growth(args, model, opt, oc, step)
         save(args.out / f"grown_step{step:06d}.pt", model, opt, step, oc, args_dict, extra)
         save(latest, model, opt, step, oc, args_dict, extra)
@@ -251,6 +374,9 @@ def main(argv: list[str] | None = None) -> None:
         model.to(device)
         opt = build_optimizer(model, oc, width_mult=args.width_mult)
         step = 0
+        extra |= {"identity": identity | parent_fingerprint(None),
+                  "identity_meta": {"source": "first launch", "at_step": step},
+                  "resume_history": [launch | {"kind": "start", "at_step": step}], "clip_stats": new_clip_stats(step)}
         save(latest, model, opt, step, oc, args_dict, extra)
 
     data = ChunkData(files, model.cfg.ctx, args.batch, args.data_seed)
@@ -260,10 +386,20 @@ def main(argv: list[str] | None = None) -> None:
     t0, last = time.time(), [time.time()]
     save_steps = set(args.save_steps)
 
+    stats = extra["clip_stats"]
+
     def on_step(s: int, met: dict) -> None:
+        # every step, not only logged ones: a spike or clipped step between two records would otherwise be lost
+        accumulate(stats["since_log"], met)
+        accumulate(stats["total"], met)
         if s % args.log_every == 0:
             now = time.time()
-            rec = {"step": s, **met, "sec_per_step": (now - last[0]) / args.log_every}
+            w = stats["since_log"]
+            rec = {"step": s, **met, "sec_per_step": (now - last[0]) / args.log_every,
+                   "steps_since_log": w["steps"], "n_clipped_since_log": w["n_clipped"],
+                   "max_grad_norm_since_log": w["max_grad_norm"], "max_loss_since_log": w["max_loss"],
+                   "min_loss_since_log": w["min_loss"]}
+            stats["since_log"] = new_window()
             last[0] = now
             if eval_data is not None and s % args.eval_every == 0:
                 rec["eval_loss"] = evaluate(model, eval_data, args.eval_batches, device, args.micro_batch)

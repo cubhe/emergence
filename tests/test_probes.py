@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from emergence.probes import FoldMoments, ridge_r2  # noqa: E402
+from emergence.probes import FoldMoments, _ols_rank_deficient, ridge_r2  # noqa: E402
 from emergence.token_stats import TokenConditionalSums  # noqa: E402
 
 
@@ -126,3 +126,108 @@ def test_crossfit_token_r2_matches_numpy():
         r2.append(1 - np.mean((xs[b] - m[ids[b]]) ** 2) / np.var(xs[b]))
     np.testing.assert_allclose(got, np.mean(r2), atol=1e-6)
     assert 0.4 < got < 0.6  # Var(f) = 1 of total 2
+
+
+def _mom64(Xs, Ys):
+    """Fit / eval moments in float64 straight from data (no float32 accumulation)."""
+    c = lambda a, b: (a - a.mean(0)).T @ (b - b.mean(0)) / len(a)
+    return {k: torch.from_numpy(np.asarray(v)) for k, v in
+            {"n": float(len(Xs)), "mx": Xs.mean(0), "my": Ys.mean(0), "cxx": c(Xs, Xs), "cxy": c(Xs, Ys),
+             "vy": Ys.var(0)}.items()}
+
+
+def test_duplicate_feature_lambda0_excl_is_refit():
+    """Codex case: feature 1 duplicates feature 0 and y = x0. Removing either copy leaves the other, so the
+    refit still has R^2 = 1 (the pseudo-inverse branch with the rank-one removal formula gave ~0)."""
+    rng = np.random.default_rng(0)
+    n, p = 4000, 5
+    X = rng.standard_normal((n, p)) * rng.uniform(0.1, 10, p) + rng.uniform(-5, 5, p)
+    X[:, 1] = X[:, 0]
+    Y = np.c_[X[:, 0], X[:, 0], X[:, 0] + X[:, 2]]
+    fold = rng.integers(0, 2, n)
+    fm = FoldMoments(2, p, 3, "cpu", total_device="cpu")
+    fm.update(torch.from_numpy(X).float(), torch.from_numpy(Y).float(), torch.from_numpy(fold))
+    res = ridge_r2(fm.pooled([0]), fm.pooled([1]), [0.0], torch.tensor([0, 1, 2]))
+    assert res["singular_lambda0"]
+    np.testing.assert_allclose(res["r2"][0].numpy(), 1.0, atol=1e-5)
+    np.testing.assert_allclose(res["r2_excl"][0, :2].numpy(), 1.0, atol=1e-5)
+    f, e = fold == 0, fold == 1
+    # target 2 without feature 2: a refit on the remaining features with one copy of the duplicate
+    ref = _np_ridge_r2(X[f][:, [0, 3, 4]], Y[f, 2], X[e][:, [0, 3, 4]], Y[e, 2], 0.0)
+    np.testing.assert_allclose(res["r2_excl"][0, 2].item(), ref, atol=2e-4)
+
+
+def test_rank_deficient_lambda0_matches_bruteforce_refit():
+    """lambda = 0 with exact dependencies (a duplicate, an affine combination, a dead feature): r2 and every
+    r2_excl equal an explicit least-squares refit on the data without the excluded feature."""
+    rng = np.random.default_rng(11)
+    n, p = 3000, 8
+    X = rng.standard_normal((n, p)) * rng.uniform(0.5, 3, p) + rng.uniform(-2, 2, p)
+    X[:, 5] = X[:, 0]                                    # duplicate
+    X[:, 6] = X[:, 1] - 2 * X[:, 2] + 3                  # affine combination
+    X[:, 7] = 1.5                                        # dead
+    noise = 0.3 * rng.standard_normal((n, 7))
+    Y = np.c_[X[:, 0], X[:, 0], X[:, 1] + X[:, 2], X[:, 1] + X[:, 2], X[:, 3], X[:, 4] + X[:, 6], X[:, 3]] + noise
+    exclude = np.array([0, 5, 1, 6, 3, -1, 7])
+    f, e = np.arange(n) < n // 2, np.arange(n) >= n // 2
+    res = ridge_r2(_mom64(X[f], Y[f]), _mom64(X[e], Y[e]), [0.0], torch.from_numpy(exclude))
+    assert res["singular_lambda0"]
+    mx, sd = X[f].mean(0), X[f].std(0)
+
+    def refit(j, drop):
+        keep = [k for k in range(p) if k != drop and sd[k] > 1e-12]
+        Zf, Ze = (X[f][:, keep] - mx[keep]) / sd[keep], (X[e][:, keep] - mx[keep]) / sd[keep]
+        w = np.linalg.lstsq(Zf, Y[f, j] - Y[f, j].mean(), rcond=None)[0]
+        pred = Y[f, j].mean() + Ze @ w
+        return 1 - np.mean((Y[e, j] - pred) ** 2) / Y[e, j].var()
+
+    for j in range(len(exclude)):
+        np.testing.assert_allclose(res["r2"][0, j].item(), refit(j, None), atol=1e-9)
+        np.testing.assert_allclose(res["r2_excl"][0, j].item(), refit(j, exclude[j]), atol=1e-9)
+    # removing one copy of a duplicate, or one member of the combination, keeps the fit; the others do not
+    assert res["r2_excl"][0, 0] > 0.9 and res["r2_excl"][0, 1] > 0.9 and res["r2_excl"][0, 2] > 0.9
+    assert res["r2_excl"][0, 4] < 0.1
+
+
+def test_rank_deficient_path_on_full_rank_equals_cholesky():
+    """The rank-deficient solver on a full-rank R reduces to the Cholesky path (B = all, D empty)."""
+    rng = np.random.default_rng(5)
+    n, p, q = 4000, 10, 6
+    X = rng.standard_normal((n, p)) @ rng.standard_normal((p, p))
+    Y = X[:, :3] @ rng.standard_normal((3, q)) + rng.standard_normal((n, q))
+    m = _mom64(X, Y)
+    sd = m["cxx"].diagonal().sqrt()
+    R, r = m["cxx"] / sd[:, None] / sd[None, :], m["cxy"] / sd[:, None]
+    js, i = torch.arange(q), torch.tensor([0, 3, 9, 2, 2, 7])
+    w, w_ex = _ols_rank_deficient(R, r, p * 2.2e-16, i, js)
+    A_inv = torch.cholesky_inverse(torch.linalg.cholesky(R))
+    w0 = A_inv @ r
+    w1 = w0.clone()
+    w1 -= A_inv[:, i] * (w0[i, js] / A_inv[i, i])[None, :]
+    w1[i, js] = 0.0
+    assert (w - w0).abs().max() < 1e-10 and (w_ex - w1).abs().max() < 1e-10
+
+
+# r2 / r2_excl of the data below from ridge_r2 before the rank-deficient change (v2.4 code, full-rank path)
+_R2_OLD = [[0.9863181526243036, 0.8926440850885999, 0.8403496553784453],
+           [0.9863182395489463, 0.8926450450840941, 0.8403510446332119],
+           [0.9861713497090834, 0.8928429620404897, 0.8401638436266432],
+           [0.8048016738278883, 0.7913835547361696, 0.7037004072396751]]
+_R2_EXCL_OLD = [[0.9820081946823692, 0.8926440850885999, 0.8404386972421812],
+                [0.9820078874364508, 0.8926450450840941, 0.8404388732967676],
+                [0.9649281493614367, 0.8928429620404897, 0.8396969226405472],
+                [0.48335392357251705, 0.7913835547361696, 0.6945795502820618]]
+
+
+def test_full_rank_unchanged_from_previous_implementation():
+    """Full-rank random data: lambda = 0 and lambda > 0 take the unchanged Cholesky path (no singular flag)
+    and reproduce the previous implementation's values (frozen above) to < 1e-10."""
+    rng = np.random.default_rng(2024)
+    n, p, q = 2000, 6, 3
+    X = rng.standard_normal((n, p)) @ rng.standard_normal((p, p)) + rng.uniform(-3, 3, p)
+    Y = X[:, :3] @ rng.standard_normal((3, q)) + rng.standard_normal((n, q))
+    f, e = np.arange(n) < 1200, np.arange(n) >= 1200
+    res = ridge_r2(_mom64(X[f], Y[f]), _mom64(X[e], Y[e]), [0.0, 1e-6, 1e-2, 1.0], torch.tensor([2, -1, 4]))
+    assert not res["singular_lambda0"] and res["psd_projected"] == []
+    np.testing.assert_allclose(res["r2"].numpy(), _R2_OLD, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(res["r2_excl"].numpy(), _R2_EXCL_OLD, rtol=0, atol=1e-10)

@@ -29,6 +29,10 @@ from scipy.stats import rankdata, spearmanr
 
 FINAL = 15259
 D_HI = 0.2
+# floor on (1 - rho_1^2)(1 - rho_2^2) in drift_partial: below it (e.g. one copy with |rho| > 1 - 5e-9, or both
+# with |rho| > 1 - 5e-5) the numerator c_12 - rho_1 rho_2 is of the size of the correlations' rounding error,
+# and dividing by sqrt(den) < 1e-4 would amplify that error into the partial correlation
+PARTIAL_DEN_MIN = 1e-8
 
 
 def effective(z) -> np.ndarray:
@@ -58,9 +62,14 @@ def v2_enrichment(zc, zr) -> tuple[float | None, list]:
     return (float(np.median(vals)) if vals else None), per_layer
 
 
-def seed_rule(holds: list[bool]) -> str:
+def seed_rule(holds: list[bool | None]) -> str:
     """Registered seed rule (2c): two seeds, veto if both hold and a third seed if one holds; three or more
-    seeds, majority."""
+    seeds, majority. One entry per seed with inputs (the caller leaves out seeds whose inputs are missing);
+    None = the condition is not evaluable on that seed (V2: no layer with both D > 0.2 sets non-empty; V1: no
+    effective pair). Such a seed makes the decision "不可评" (2c: V2 不可评时由 V1 决定) rather than "inputs
+    missing", because running more seeds would not make it evaluable."""
+    if any(h is None for h in holds):
+        return "不可评"
     if len(holds) < 2:
         return "inputs missing"
     if len(holds) == 2:
@@ -126,11 +135,13 @@ def describe(z) -> dict:
 
 def drift_partial(r1: np.ndarray, r2: np.ndarray, c: np.ndarray) -> np.ndarray:
     """Partial correlation of the two copies' drift given the parent, (c - r1 r2) / sqrt((1 - r1^2)(1 - r2^2)),
-    clipped to [-1, 1]; NaN where a copy has not drifted at all (r = +-1) or an input is NaN."""
+    clipped to [-1, 1]; NaN where a copy has (almost) not drifted, (1 - r1^2)(1 - r2^2) < PARTIAL_DEN_MIN, or
+    an input is NaN."""
     r1, r2, c = (np.clip(v, -1, 1) for v in (r1, r2, c))
     den = (1 - r1 ** 2) * (1 - r2 ** 2)
+    ok = den >= PARTIAL_DEN_MIN                    # False for NaN too
     with np.errstate(invalid="ignore", divide="ignore"):
-        p = np.where(den > 0, (c - r1 * r2) / np.sqrt(np.where(den > 0, den, 1)), np.nan)
+        p = np.where(ok, (c - r1 * r2) / np.sqrt(np.where(ok, den, 1)), np.nan)
     return np.clip(p, -1, 1)
 
 
@@ -245,8 +256,10 @@ def main() -> None:
         rep["seeds"][sd.name] = seed
     dp = args.probes[0]
     for cond in ("V1", "V2"):
-        h = [s[cond].get(dp, {}).get("holds") for s in rep["seeds"].values()]
-        rep[f"{cond}_decision"] = seed_rule([x for x in h if x is not None])
+        # a seed without an entry for the decision probe has missing inputs and is left out; an entry with
+        # holds None (not evaluable) is kept, so seed_rule can report it as such
+        h = [s[cond][dp]["holds"] for s in rep["seeds"].values() if dp in s[cond]]
+        rep[f"{cond}_decision"] = seed_rule(h)
     rep["V2_degenerate_seeds"] = [n for n, s in rep["seeds"].items() if s["V2"].get(dp, {}).get("degenerate")]
     (args.runs / "p0b_report.json").write_text(json.dumps(rep, indent=1))
     (args.runs / "p0b_report.md").write_text(render(rep))
