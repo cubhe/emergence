@@ -72,4 +72,15 @@ Within the 102,177-token prefix, 6.4% of tokens have a token ID that occurs only
 | 25000 | 4,420 | 0.250 | 3,349 | 0.226 |
 | 143000 | 6,274 | 0.251 | 5,727 | 0.237 |
 
+**Reference-rule probe (item 1a(4); robustness only, not part of the verdict).** Pairs with corr >= theta on the reference-rule probe, next to the main probe (full 10M-token matching) and the paper.
+
+| step | ref tokens | >= 0.0 | >= 0.1 | >= 0.2 | >= 0.3 | >= 0.4 | >= 0.5 | >= 0.6 | >= 0.7 | main probe, all pairs | paper |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 9,564,160 | 592 | 592 | 460 | 116 | 57 | 33 | 19 | 6 | 577 | 106 |
+| 1000 | 9,564,160 | 11,617 | 11,617 | 11,086 | 1,430 | 98 | 15 | 6 | 0 | 12,043 | 9,770 |
+| 10000 | 9,564,160 | 3,638 | 3,622 | 2,284 | 1,135 | 656 | 383 | 219 | 102 | 3,891 | 3,787 |
+| 143000 | 9,564,160 | 6,009 | 6,006 | 5,481 | 4,138 | 2,690 | 1,621 | 954 | 446 | 6,274 | 5,178 |
+
+Peak height N_0.2(1000) - N_0.2(10000) on 10M tokens: reference-rule probe 8,802, main probe 9,277.
+
 **Criterion H0a-1'' (theta = 0.2).** {"H_real": 9325, "H_glob": [0, 0, 0], "H_tok": [1366, 1359, 1350], "A": false, "median_tau_1000": 0.46370643315221327, "status": "C: peak mainly shared responses beyond token identity"}
