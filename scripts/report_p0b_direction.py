@@ -42,7 +42,12 @@ def e(x):
 
 
 def pval(r):
-    return "—" if r is None or r["p"] is None else f"{r['p']:.3f}"
+    """p = n_ge / n_perm; with n_ge = 0 the bound and the count (Neon, T2 review)."""
+    if r is None or r["p"] is None:
+        return "—"
+    if r["n_ge"] == 0:
+        return f"< {1 / r['n_perm']:g}（{r['n_perm']} 次置换中 0 次）"
+    return f"{r['p']:.3f}"
 
 
 def code(x):

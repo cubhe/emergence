@@ -487,6 +487,11 @@ def test_report(tmp_path, monkeypatch):
     bad["seeds"]["0"]["steps"]["3"]["null"]["S_a"]["n_ge"] = 100
     with pytest.raises(ValueError, match="registered rule"):
         report.render(bad, path)
+    # p = n_ge / n_perm; n_ge = 0 is shown as the bound with the count (Neon, T2)
+    assert report.pval({"p": 0.0, "n_ge": 0, "n_perm": 1000}) == "< 0.001（1000 次置换中 0 次）"
+    assert report.pval({"p": 0.002, "n_ge": 2, "n_perm": 1000}) == "0.002"
+    assert report.pval(None) == "—" and report.pval({"p": None, "n_ge": None, "n_perm": 1000}) == "—"
+    assert "< 0.005（200 次置换中 0 次）" in md and "（0.000）" not in md
     # weights only: rendered, not evaluable
     w = pd.run_analyze(root, [], tmp_path / "w")
     md, head = report.render(json.loads((tmp_path / "w/result.json").read_text()), tmp_path / "w/result.json")
