@@ -16,7 +16,10 @@ Checkpoints: <out>/ckpt_latest.pt (rolling, every --ckpt-every steps and at exit
 Run identity: the first launch stores extra["identity"] (seeds, model size, growth method and all its
 parameters, parent checkpoint path / step / size / SHA-256). A resume ignores --init-from and --grow and
 continues from ckpt_latest.pt, so a changed identity argument would silently relabel the old weights; it is
-refused instead. Arguments that may change between launches (stop step, intervals, ...) are appended to
+refused instead. A branch's first launch also checks the model arguments, init_seed and width_mult against the
+parent, and every resume checks the model arguments against the checkpoint's model_cfg. Fields that cannot be
+verified (old checkpoints) are kept apart in extra["identity_unverified"] and reported at every launch.
+Arguments that may change between launches (stop step, intervals, ...) are appended to
 extra["resume_history"]. Log records carry statistics accumulated over every step since the previous
 record (steps, clipped steps, max gradient norm, max / min loss); the accumulators live in
 extra["clip_stats"] so that a resume continues them.
@@ -104,6 +107,11 @@ IDENTITY_ARGS = ("init_seed", "data_seed", "vocab_size", "d_model", "n_layers", 
                  "grow", "split_eps", "split_mode", "split_delta", "reset_moments", "noise_seed", "new_warmup_frac",
                  "expand_keep_old_lr")
 PARENT_FIELDS = ("parent_step", "parent_size", "parent_sha256")
+# Arguments a branch inherits with its parent's weights: growth changes only model_cfg.ffn_blocks, so the structure
+# must equal the parent's model_cfg (and, on resume, the checkpoint's own); init_seed and width_mult must equal the
+# parent's identity or saved args. Otherwise the recorded identity would contradict the weights.
+STRUCTURE_ARGS = ("vocab_size", "d_model", "n_layers", "n_heads", "d_ff", "ctx")
+INHERITED_ARGS = ("init_seed", "width_mult")
 # Arguments that may legitimately change between launches of one run; recorded per launch, not checked.
 RESUME_ARGS = ("out", "train_data", "eval_data", "eval_batches", "eval_every", "stop_step", "save_steps", "ckpt_every",
                "log_every", "device")
@@ -118,12 +126,23 @@ def parent_fingerprint(path: Path | None) -> dict:
         return dict.fromkeys(PARENT_FIELDS)
     if not path.exists():
         return {}
+    # loaded before hashing, and refused with a message: a wrong --init-from (a token or probe file) would otherwise
+    # be hashed in full and then fail with an unpickling traceback
+    try:
+        step = torch.load(path, map_location="cpu", weights_only=False, mmap=True)["step"]   # mmap: the pickle only
+    except Exception as e:
+        raise SystemExit(f"--init-from {path} is not a checkpoint of this script ({type(e).__name__}: {e})") from None
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for buf in iter(lambda: f.read(1 << 24), b""):
             h.update(buf)
-    step = torch.load(path, map_location="cpu", weights_only=False, mmap=True)["step"]   # mmap: reads the pickle only
     return {"parent_step": int(step), "parent_size": path.stat().st_size, "parent_sha256": h.hexdigest()}
+
+
+def same_path(a: str | None, b: str | None) -> bool:
+    """Paths equal as stored or after resolving symbolic links (abspath keeps links, so the same parent reached
+    through a linked directory would otherwise count as another parent)."""
+    return a == b or (a is not None and b is not None and os.path.realpath(a) == os.path.realpath(b))
 
 
 def run_identity(args) -> dict:
@@ -142,7 +161,12 @@ def identity_from_args(saved_args: dict, now: dict) -> tuple[dict, list[str]]:
         if s is None:
             missing.append(k)
         elif k == "init_from":
-            ident[k] = None if s == "None" else os.path.abspath(s)
+            if s == "None":
+                ident[k] = None
+            elif os.path.isabs(s):
+                ident[k] = os.path.abspath(s)
+            else:                                    # relative to the cwd of a launch we cannot know: not rebuilt
+                missing.append(k)
         elif isinstance(v, bool):                    # before int: bool is a subclass of int
             ident[k] = s == "True"
         else:
@@ -326,24 +350,69 @@ def main(argv: list[str] | None = None) -> None:
     launch = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
               **{k: args_dict[k] for k in RESUME_ARGS}}
 
+    def check_parent(ck: dict, where: Path) -> tuple[list[str], list[str]]:
+        """First launch of a branch: refuse if an inherited argument differs from the parent (e.g. a branch of the
+        seed-1 trunk launched without --init-seed 1 would be recorded as seed 0, and a later resume with the
+        right seed refused). Returns (fields checked, fields the parent does not record)."""
+        cfg, pid, pargs = ck["model_cfg"], ck["extra"].get("identity") or {}, ck.get("args") or {}
+        have, missing = {k: cfg.get(k) for k in STRUCTURE_ARGS}, []
+        for k in INHERITED_ARGS:          # the parent's verified identity first, else its saved args (strings)
+            try:
+                have[k] = pid[k] if k in pid else type(getattr(args, k))(pargs[k])
+            except (KeyError, TypeError, ValueError):
+                missing.append(k)
+        diff = [k for k in have if have[k] != getattr(args, k)]
+        if diff:
+            raise SystemExit(f"branch arguments differ from the parent {where}: "
+                             + "; ".join(f"{k}: parent {have[k]!r}, now {getattr(args, k)!r}" for k in diff))
+        return sorted(have), missing
+
     def check_identity(ck: dict, where: Path, step: int) -> dict:
-        """Refuse to resume under another identity; return the identity entries to keep saving."""
+        """Refuse to resume under another identity; return the identity entries to keep saving.
+
+        extra["identity"] keeps verified values only. A field that cannot be verified (rebuilt from an old
+        checkpoint's args: its parent fingerprint, args it did not save, a relative --init-from) is listed in
+        identity_meta["unchecked"], kept with this launch's value in extra["identity_unverified"] and reported at
+        every launch; merged into the identity it would pass as checked from the second resume on."""
         saved = ck["extra"].get("identity")
-        meta = ck["extra"].get("identity_meta")
-        unchecked = []
+        meta = dict(ck["extra"].get("identity_meta") or {})
         if saved is None:                 # written before identities were stored: rebuild, never refuse for that alone
             saved, unchecked = identity_from_args(ck.get("args") or {}, identity)
-            meta = {"source": "rebuilt from saved args", "at_step": step, "unchecked": unchecked}
+            meta = {"source": "rebuilt from saved args", "at_step": step}
+        else:
+            unchecked = list(meta.get("unchecked", []))
+            if (meta.get("source") == "first launch" and saved.get("init_from") is not None
+                    and "parent_checked" not in meta):
+                # a branch started before check_parent existed: what it inherited was never compared with the parent
+                unchecked += [k for k in INHERITED_ARGS if k not in unchecked]
+            # identities saved by the previous version merged the unchecked values in: take them out again
+            saved = {k: v for k, v in saved.items() if k not in unchecked}
+        cfg = ck["model_cfg"]
+        bad = [k for k in STRUCTURE_ARGS if cfg.get(k) != getattr(args, k)]
+        if bad:
+            raise SystemExit(f"model arguments differ from the weights in {where}: "
+                             + "; ".join(f"{k}: model_cfg {cfg.get(k)!r}, now {getattr(args, k)!r}" for k in bad))
+        # init_from before the fingerprint: a wrong --init-from is refused without hashing or loading it
+        if "init_from" in saved and not same_path(saved["init_from"], identity["init_from"]):
+            raise SystemExit(f"run identity differs from {where}: init_from: saved {saved['init_from']!r}, "
+                             f"now {identity['init_from']!r} (resume with the original arguments, or use a new --out)")
         now = identity | parent_fingerprint(args.init_from)
-        diff = [k for k in saved if k in now and saved[k] != now[k]]
+        diff = [k for k in saved if k in now and k != "init_from" and saved[k] != now[k]]
         if diff:
             raise SystemExit(f"run identity differs from {where}: "
                              + "; ".join(f"{k}: saved {saved[k]!r}, now {now[k]!r}" for k in diff)
                              + " (resume with the original arguments, or use a new --out)")
-        unchecked = sorted(set(unchecked) | (set(saved) ^ set(now)))
+        unchecked = sorted(set(unchecked) | (set(now) - set(saved)))
+        stale = sorted(set(saved) - set(now))   # e.g. the parent file is gone: verified before, not re-checked now
+        if unchecked or stale:
+            never = f" (never verified, kept apart in identity_unverified: {', '.join(unchecked)})" if unchecked else ""
+            print(f"warning: identity fields not checked against {where}: {', '.join(unchecked + stale)}{never}",
+                  flush=True)
+        out = {"identity": saved, "identity_meta": meta}
         if unchecked:
-            print(f"warning: identity fields not checked against {where}: {', '.join(unchecked)}", flush=True)
-        return {"identity": now | saved, "identity_meta": meta}
+            meta["unchecked"] = unchecked
+            out["identity_unverified"] = {k: now.get(k) for k in unchecked}
+        return out
 
     extra = {"data": signature}
     if latest.exists():
@@ -358,9 +427,16 @@ def main(argv: list[str] | None = None) -> None:
     elif args.init_from is not None:
         model, opt, step, oc, ck = load(args.init_from, device)
         check_signature(ck, args.init_from)
-        extra |= {"identity": identity | parent_fingerprint(args.init_from),
-                  "identity_meta": {"source": "first launch", "at_step": step},
+        checked, unchecked = check_parent(ck, args.init_from)
+        ident = identity | parent_fingerprint(args.init_from)
+        meta = {"source": "first launch", "at_step": step, "parent_checked": checked}
+        extra |= {"identity": {k: v for k, v in ident.items() if k not in unchecked}, "identity_meta": meta,
                   "resume_history": [launch | {"kind": "branch", "at_step": step}], "clip_stats": new_clip_stats(step)}
+        if unchecked:                     # the parent does not record them: same treatment as in check_identity
+            meta["unchecked"] = unchecked
+            extra["identity_unverified"] = {k: ident[k] for k in unchecked}
+            print(f"warning: identity fields not checked against {args.init_from}: {', '.join(unchecked)} "
+                  "(never verified, kept apart in identity_unverified)", flush=True)
         opt = apply_growth(args, model, opt, oc, step)
         save(args.out / f"grown_step{step:06d}.pt", model, opt, step, oc, args_dict, extra)
         save(latest, model, opt, step, oc, args_dict, extra)

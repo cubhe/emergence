@@ -164,6 +164,10 @@ def score(model, tokens, batch=32, head_rows=2048):
 def run(root, out, seed, device, steps=None):
     # Resolve the default at call time (not as a default argument) so the scored steps follow STEPS.
     steps = STEPS if steps is None else tuple(steps)
+    # the rule of training_frequencies, checked before out exists: there it runs only after docs.npz is written,
+    # and the partial out it leaves blocks a rerun (mkdir exist_ok=False); parse_steps covers only the CLI
+    if not steps or list(steps) != sorted(set(steps)) or steps[0] < 1:
+        raise ValueError(f"steps must be positive and strictly increasing: {steps}")
     start = time.monotonic()
     # A mistyped --steps would otherwise fail only after the training-shard pass and leave a
     # partial `out` behind, which blocks re-running with the same --out.

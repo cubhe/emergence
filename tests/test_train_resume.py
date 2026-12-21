@@ -1,5 +1,6 @@
 """Resume identity and per-step clipping statistics of emergence.train (CPU, float32)."""
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -182,8 +183,19 @@ def test_old_checkpoint_without_identity_still_resumes(tmp_path, trunk, capsys):
     assert_same_weights(c1, c2)
     meta = c2["extra"]["identity_meta"]
     assert meta["source"] == "rebuilt from saved args" and meta["at_step"] == 7
-    assert c2["extra"]["identity"] == c1["extra"]["identity"]
+    # fields that could not be rebuilt are kept apart with this launch's values, not merged into the identity
+    unverified = {"new_warmup_frac", *T.PARENT_FIELDS}
+    assert set(meta["unchecked"]) == unverified
+    assert c2["extra"]["identity"] == {k: v for k, v in c1["extra"]["identity"].items() if k not in unverified}
+    assert c2["extra"]["identity_unverified"] == {k: c1["extra"]["identity"][k] for k in unverified}
     assert c2["extra"]["clip_stats"]["total"]["since_step"] == 7
+    # ... and stay unverified: the second resume warns again instead of taking them as checked
+    T.main(common(tmp_path / "A2", data) + a + ["--stop-step", "10"])
+    warn = [line for line in capsys.readouterr().out.splitlines() if line.startswith("warning:")]
+    assert len(warn) == 1 and all(k in warn[0] for k in unverified)
+    c3 = latest(tmp_path / "A2")
+    assert c3["extra"]["identity"] == c2["extra"]["identity"]
+    assert c3["extra"]["identity_unverified"] == c2["extra"]["identity_unverified"]
     # a run from scratch has no parent: nothing is left unchecked
     T.main(common(tmp_path / "S", data) + ["--stop-step", "3"])
     p = tmp_path / "S" / "ckpt_latest.pt"
@@ -193,3 +205,154 @@ def test_old_checkpoint_without_identity_still_resumes(tmp_path, trunk, capsys):
     capsys.readouterr()
     T.main(common(tmp_path / "S", data) + ["--stop-step", "4"])
     assert "warning:" not in capsys.readouterr().out
+
+
+
+def test_branch_first_launch_checks_parent(tmp_path, trunk, capsys):
+    """Neon R6/N1 item 2: the weights of a branch come from its parent, so the model arguments, init_seed and
+    width_mult of the first launch must match the parent; a mismatch used to be recorded as the identity."""
+    data, parent = trunk
+    a = split_args(parent, 17)
+    for extra, match in ((["--init-seed", "1"], "init_seed: parent 0, now 1"), (["--d-ff", "32"], "d_ff: parent 16"),
+                         (["--width-mult", "2"], "width_mult: parent 1.0, now 2.0")):
+        out = tmp_path / ("bad" + extra[0])
+        with pytest.raises(SystemExit, match=match):
+            T.main(common(out, data) + a + extra + ["--stop-step", "7"])
+        assert not list(out.glob("*.pt"))
+    capsys.readouterr()
+    T.main(common(tmp_path / "A", data) + a + ["--stop-step", "7"])
+    assert "warning:" not in capsys.readouterr().out
+    ck = latest(tmp_path / "A")
+    assert set(T.STRUCTURE_ARGS + T.INHERITED_ARGS) == set(ck["extra"]["identity_meta"]["parent_checked"])
+    assert "identity_unverified" not in ck["extra"]
+    # a parent without a stored identity (all current trunks) is checked against its saved args
+    old = torch.load(parent, map_location="cpu", weights_only=False)
+    old["extra"] = {"data": old["extra"]["data"]}
+    old["args"]["init_seed"] = "1"
+    p1 = tmp_path / "old_parent.pt"
+    torch.save(old, p1)
+    with pytest.raises(SystemExit, match="init_seed: parent 1, now 0"):
+        T.main(common(tmp_path / "B1", data) + split_args(p1, 17) + ["--stop-step", "7"])
+    # an arg the parent never saved cannot be checked: kept apart and reported at the first launch and every resume
+    old["args"]["init_seed"] = "0"
+    del old["args"]["width_mult"]
+    torch.save(old, p1)
+    capsys.readouterr()
+    T.main(common(tmp_path / "B2", data) + split_args(p1, 17) + ["--stop-step", "7"])
+    assert "width_mult" in capsys.readouterr().out
+    ck = latest(tmp_path / "B2")
+    assert "width_mult" not in ck["extra"]["identity"] and ck["extra"]["identity_unverified"] == {"width_mult": 1.0}
+    T.main(common(tmp_path / "B2", data) + split_args(p1, 17) + ["--stop-step", "8"])
+    assert "width_mult" in capsys.readouterr().out
+    assert latest(tmp_path / "B2")["extra"]["identity_unverified"] == {"width_mult": 1.0}
+
+
+def test_resume_checks_model_cfg_and_init_from_first(tmp_path, trunk):
+    data, parent = trunk
+    a = split_args(parent, 17)
+    T.main(common(tmp_path / "A", data) + a + ["--stop-step", "7"])
+    with pytest.raises(SystemExit, match="model arguments differ from the weights.*n_heads: model_cfg 2, now 4"):
+        T.main(common(tmp_path / "A", data) + a + ["--n-heads", "4", "--stop-step", "9"])
+    # a wrong --init-from is refused on its path, before it is hashed or unpickled
+    junk = tmp_path / "probe.npz"
+    np.savez(junk, x=np.zeros(3))
+    with pytest.raises(SystemExit, match="init_from: saved"):
+        T.main(common(tmp_path / "A", data) + split_args(junk, 17) + ["--stop-step", "9"])
+    # the same parent reached through a symbolic link is the same parent
+    link = tmp_path / "link"
+    link.symlink_to(parent.parent, target_is_directory=True)
+    T.main(common(tmp_path / "A", data) + split_args(link / parent.name, 17) + ["--stop-step", "8"])
+    assert latest(tmp_path / "A")["step"] == 8
+
+
+def test_old_checkpoint_relative_init_from(tmp_path, trunk, monkeypatch, capsys):
+    """An old checkpoint whose args hold a relative --init-from: its directory is unknown, so the path is not
+    compared (it used to be resolved against the current directory and refused); a non-checkpoint parent file
+    is refused with a message."""
+    data, parent = trunk
+    T.main(common(tmp_path / "A", data) + split_args(parent, 17) + ["--stop-step", "7"])
+    p = tmp_path / "A" / "ckpt_latest.pt"
+    ck = torch.load(p, map_location="cpu", weights_only=False)
+    ck["extra"] = {"data": ck["extra"]["data"]}
+    ck["args"]["init_from"] = "trunk/step000006.pt"                 # launched from tmp_path
+    torch.save(ck, p)
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    junk = tmp_path / "probe.npz"
+    np.savez(junk, x=np.zeros(3))
+    with pytest.raises(SystemExit, match="is not a checkpoint of this script"):
+        T.main(common(tmp_path / "A", data) + split_args(junk, 17) + ["--stop-step", "8"])
+    capsys.readouterr()
+    T.main(common(tmp_path / "A", data) + split_args(parent, 17) + ["--stop-step", "8"])
+    warn = [line for line in capsys.readouterr().out.splitlines() if line.startswith("warning:")]
+    assert len(warn) == 1 and "init_from" in warn[0]
+    ck = latest(tmp_path / "A")
+    assert "init_from" not in ck["extra"]["identity"] and ck["extra"]["identity_unverified"]["init_from"] == str(parent)
+
+
+def test_merged_identity_of_previous_version_is_demoted(tmp_path, trunk, capsys):
+    """Checkpoints saved by the previous version: a rebuilt identity with the unchecked values merged in, and a
+    branch identity stored without the parent check. Neither may count as verified."""
+    data, parent = trunk
+    a = split_args(parent, 17)
+    T.main(common(tmp_path / "A", data) + a + ["--stop-step", "7"])
+    p = tmp_path / "A" / "ckpt_latest.pt"
+    ck = torch.load(p, map_location="cpu", weights_only=False)
+    ck["extra"]["identity_meta"] = {"source": "rebuilt from saved args", "at_step": 7, "unchecked": ["parent_sha256"]}
+    torch.save(ck, p)
+    capsys.readouterr()
+    T.main(common(tmp_path / "A", data) + a + ["--stop-step", "8"])
+    assert "parent_sha256" in capsys.readouterr().out
+    ex = latest(tmp_path / "A")["extra"]
+    assert "parent_sha256" not in ex["identity"] and set(ex["identity_unverified"]) == {"parent_sha256"}
+    ck = torch.load(p, map_location="cpu", weights_only=False)
+    ck["extra"]["identity_meta"] = {"source": "first launch", "at_step": 6}          # no parent_checked
+    ck["extra"]["identity"] |= {"parent_sha256": ex["identity_unverified"]["parent_sha256"]}
+    ck["extra"].pop("identity_unverified")
+    torch.save(ck, p)
+    T.main(common(tmp_path / "A", data) + a + ["--stop-step", "9"])
+    assert "init_seed" in capsys.readouterr().out
+    ex = latest(tmp_path / "A")["extra"]
+    assert set(ex["identity_unverified"]) == set(T.INHERITED_ARGS) and "parent_sha256" in ex["identity"]
+
+
+def test_resume_after_parent_deleted(tmp_path, trunk, capsys):
+    data, parent = trunk
+    a = split_args(parent, 17)
+    T.main(common(tmp_path / "A1", data) + a + ["--stop-step", "9"])
+    T.main(common(tmp_path / "A2", data) + a + ["--stop-step", "7"])
+    parent.unlink()
+    capsys.readouterr()
+    T.main(common(tmp_path / "A2", data) + a + ["--stop-step", "9"])
+    warn = [line for line in capsys.readouterr().out.splitlines() if line.startswith("warning:")]
+    assert len(warn) == 1 and all(k in warn[0] for k in T.PARENT_FIELDS) and "never verified" not in warn[0]
+    c1, c2 = latest(tmp_path / "A1"), latest(tmp_path / "A2")
+    assert_same_weights(c1, c2)
+    assert c2["extra"]["identity"] == c1["extra"]["identity"]        # verified at the first launch: kept
+    assert "identity_unverified" not in c2["extra"]
+
+
+def test_expand_resume_with_changed_resume_args_is_bitwise(tmp_path, trunk):
+    """An expand branch interrupted and resumed with other RESUME_ARGS (log / checkpoint intervals) gives the
+    weights and optimizer state of an uninterrupted run; the launches are recorded in resume_history."""
+    data, parent = trunk
+    e = ["--init-from", str(parent), "--grow", "expand", "--noise-seed", "17"]
+    T.main(common(tmp_path / "E1", data, log_every=2) + e + ["--stop-step", "11"])
+    T.main(common(tmp_path / "E2", data, log_every=2) + e + ["--stop-step", "7"])
+    T.main(common(tmp_path / "E2", data, log_every=3) + e + ["--ckpt-every", "2", "--stop-step", "11"])
+    c1, c2 = latest(tmp_path / "E1"), latest(tmp_path / "E2")
+    assert [len(b) for b in c2["model_cfg"]["ffn_blocks"]] == [2, 2]
+    assert_same_weights(c1, c2)
+    assert c1["extra"]["identity"] == c2["extra"]["identity"]
+    h = c2["extra"]["resume_history"]
+    assert [(x["kind"], x["log_every"], x["ckpt_every"]) for x in h] == [("branch", "2", "1000"), ("resume", "3", "2")]
+    r2 = records(tmp_path / "E2")
+    assert [r["step"] for r in r2] == [9] and r2[0]["steps_since_log"] == 3   # window 7-9 spans the two launches
+
+
+def test_accumulate_propagates_nan():
+    acc = T.new_window()
+    for loss, g in ((2.0, 1.0), (float("nan"), float("nan")), (1.0, 3.0), (5.0, 0.5)):
+        T.accumulate(acc, {"loss": loss, "grad_norm": g, "clipped": g > 1.0})
+    assert acc["steps"] == 4 and acc["n_clipped"] == 1                   # NaN > clip is False, as in train_steps
+    assert all(math.isnan(acc[k]) for k in ("max_grad_norm", "max_loss", "min_loss"))   # a diverged step stays visible

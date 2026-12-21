@@ -83,12 +83,15 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
     Features are standardised with the fit set's std; dead features (std < 1e-12) are dropped.
     lambda = 0 is ordinary least squares via a Cholesky inverse of the live features' correlation
     matrix; if that matrix is singular (Cholesky fails, or succeeds only with a pivot L_kk^2 <= tol, i.e.
-    a feature whose residual variance given the others is at rounding level) singular_lambda0 is set and
+    a feature whose residual variance given the others is below what float32-accumulated moments resolve;
+    the full-rank path, unchanged from before, needs every pivot above tol) singular_lambda0 is set and
     linearly dependent features are dropped first (_ols_rank_deficient), so that r2 and r2_excl equal a
     refit without them, and r2_excl a refit without feature exclude[j] as well.
     For lambda > 0, if R + lambda I is not positive definite (float32 partial sums of the moments can leave
     R with eigenvalues slightly below 0), R is first projected onto the positive semidefinite cone
     (eigenvalues clamped at 0); psd_projected lists those lambdas and min_eig gives R's smallest eigenvalue.
+    At lambda = 0 the same projection precedes _ols_rank_deficient when the Cholesky fails and R has a
+    negative eigenvalue (psd_projected then contains 0.0).
     """
     sd = fit["cxx"].diagonal().clamp_min(0).sqrt()
     live = sd > 1e-12
@@ -147,7 +150,20 @@ def ridge_r2(fit: dict, ev: dict, lambdas: list[float], exclude: torch.Tensor | 
             # not the pseudo-inverse: with it the removal identity below is not a refit without feature
             # i (two identical features: it zeroes both, R^2 = 0 instead of 1)
             out["singular_lambda0"] = True
-            w, w_ex = _ols_rank_deficient(R_l, r_l, tol0, i, js)
+            R0 = R_l
+            if int(info) != 0:
+                # pstrf assumes a positive semidefinite matrix. A failed Cholesky can mean R is indefinite
+                # (float32 partial sums, as for lambda > 0); residual variances given the basis then come out
+                # negative, so a feature that should replace an excluded one is missed or joins with a pivot
+                # shrunk towards 0. Project as for lambda > 0: the result is the exact one for the projected R.
+                # (A Cholesky that succeeded with a small pivot leaves R positive definite up to rounding.)
+                if eig is None:
+                    eig = torch.linalg.eigh(R_l)
+                    out["min_eig"] = float(eig.eigenvalues.min())
+                if out["min_eig"] < 0:
+                    R0 = (eig.eigenvectors * eig.eigenvalues.clamp_min(0)) @ eig.eigenvectors.T
+                    out["psd_projected"].append(lam)
+            w, w_ex = _ols_rank_deficient(R0, r_l, tol0, i, js)
             out["r2"][li] = score(w)
             if exclude is not None:
                 w[:, js] = w_ex
@@ -180,6 +196,9 @@ def _ols_rank_deficient(R_l: torch.Tensor, r_l: torch.Tensor, tol: float, i: tor
                         js: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Least squares (lambda = 0) in standardised space for a singular correlation matrix R_l (p_live^2).
 
+    R_l must be positive semidefinite (ridge_r2 projects it first when it is not): with a negative eigenvalue
+    the residual variances below can be negative.
+
     A pivoted Cholesky (LAPACK pstrf, rank-revealing for positive semidefinite matrices) keeps a basis B:
     at each step the feature with the largest residual variance given those already kept, until that
     variance is <= tol. The other features (D) are linearly dependent on B and get weight 0; the fit on
@@ -195,7 +214,9 @@ def _ols_rank_deficient(R_l: torch.Tensor, r_l: torch.Tensor, tol: float, i: tor
     """
     n, q = r_l.shape
     dev, dt = R_l.device, R_l.dtype
-    c, piv, rank, _ = lapack.dpstrf(R_l.cpu().numpy(), tol=tol, lower=1)
+    c, piv, rank, info = lapack.dpstrf(R_l.cpu().numpy(), tol=tol, lower=1)
+    if info < 0:                                                           # > 0 only reports rank < n
+        raise ValueError(f"dpstrf: illegal argument {-info}")
     piv = torch.from_numpy(piv).to(dev, torch.long) - 1                    # LAPACK pivots are 1-based
     B, D = piv[:rank], piv[rank:]
     # leading rank x rank block of the factor is the Cholesky factor of R_BB (pstrf leaves the upper triangle)

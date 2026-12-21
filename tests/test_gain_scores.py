@@ -221,3 +221,16 @@ def test_synthetic_run_extra_steps(tmp_path, monkeypatch):
         assert z["freq"][1] == 768
         for branch in gs.BRANCHES:
             assert z[f"{branch}_loss"].shape == z[f"{branch}_hit"].shape == (2, 2)
+
+
+def test_run_rejects_bad_steps_before_creating_out(tmp_path, monkeypatch):
+    """Neon R6/N1 item 8: run() called directly (not through parse_steps) with empty or unordered steps fails
+    before out is created, instead of leaving docs.npz behind and blocking a rerun."""
+    _synthetic_tree(tmp_path, monkeypatch, ckpt_steps=(1, 2, 3), n_tokens=960)
+    for bad in ((), (2, 1), (2, 2), (0, 1)):
+        out = tmp_path / f"bad{len(bad)}{bad[:1]}"
+        with pytest.raises(ValueError, match="strictly increasing"):
+            gs.run(tmp_path, out, 1, torch.device("cpu"), steps=bad)
+        assert not out.exists()
+    gs.run(tmp_path, tmp_path / "ok", 1, torch.device("cpu"), steps=[2, 3])     # a list is accepted as before
+    assert json.loads((tmp_path / "ok" / "meta.json").read_text())["steps"] == [2, 3]

@@ -11,6 +11,7 @@ probe tokens it accumulates the paired moments (src/emergence/divergence.py) and
 Under independent drift (a_c = rho_c p + sqrt(1 - rho_c^2) e_c with e_1, e_2 uncorrelated with p and with
 each other) c_12 = rho_1 rho_2; the partial correlation (c_12 - rho_1 rho_2) / sqrt((1 - rho_1^2)(1 - rho_2^2))
 measures shared (> 0) or opposed (< 0) drift. B gives the drift of an unsplit neuron over the same window.
+Which of B, A and E / E' a checkpoint is comes from its recorded args.grow, checked against its FFN blocks.
 Output: <out>/<branch>__<ckpt stem>__<probe stem>.npz with arrays (n_layers, n): rho_1, rho_2, c_12, freq_parent.
 Forward passes use bf16 autocast on CUDA, as in training.
 """
@@ -32,15 +33,24 @@ from p0b_divergence import hidden_activations, load_model  # noqa: E402
 
 
 @torch.no_grad()
-def measure(parent, child, probe: dict, num_tokens: int, batch_size: int, device: torch.device) -> dict:
+def measure(parent, child, probe: dict, num_tokens: int, batch_size: int, device: torch.device, grow: str) -> dict:
+    """grow: the child's recorded growth method (its saved args.grow). The layout alone does not identify a split:
+    a model trained from scratch at width 2n (group C, grow none) also has one block of 2n per layer, and its
+    neurons j and j + n are unrelated."""
     n = parent.blocks[0].ffn.width
+    if any([w.shape[0] for w in blk.ffn.up_w] != [n] for blk in parent.blocks):
+        raise SystemExit(f"expects a parent with one FFN block of width {n} in every layer (the trunk)")
+    if len(child.blocks) != len(parent.blocks):      # zip below would drop the extra layers silently
+        raise SystemExit(f"parent has {len(parent.blocks)} layers, the checkpoint {len(child.blocks)}")
     blocks = [[w.shape[0] for w in blk.ffn.up_w] for blk in child.blocks]
-    split = all(b == [2 * n] for b in blocks)
     # E / E' (grow.expand): the old neurons keep block 0, i.e. columns 0..n-1 of the concatenated activations,
     # and the new ones are appended as block 1; old j is then paired with parent j exactly as in B
-    expanded = all(len(b) == 2 and b[0] == n for b in blocks)
-    if not (split or expanded or all(b == [n] for b in blocks)):
-        raise SystemExit("expects an unsplit (B), a split (A) or an expanded (E / E') checkpoint of the parent's width")
+    layout = {"none": lambda b: b == [n], "split": lambda b: b == [2 * n],
+              "expand": lambda b: len(b) == 2 and b[0] == n}
+    if grow not in layout or not all(layout[grow](b) for b in blocks):
+        raise SystemExit(f"expects an unsplit (B, grow none), a split (A, grow split) or an expanded (E / E', grow "
+                         f"expand) checkpoint of the parent's width {n}; got grow={grow!r}, FFN blocks {blocks}")
+    split = grow == "split"
     acc = {k: [CopyPairMoments(n, device) for _ in parent.blocks] for k in (("p1", "p2", "12") if split else ("p1",))}
     lengths = probe["lengths"]
     n_seq = min(len(lengths), int(np.searchsorted(np.cumsum(lengths), num_tokens)) + 1)
@@ -87,8 +97,10 @@ def main() -> None:
         if not ck.exists():
             print(json.dumps({"missing": str(ck)}), flush=True)
             continue
+        # growth record from the metadata (mmap: the pickle only); train.py saves args as strings
+        grow = (torch.load(ck, map_location="cpu", weights_only=False, mmap=True).get("args") or {}).get("grow")
         t0 = time.time()
-        res = measure(parent, load_model(ck, dev), probe, args.num_tokens, args.batch_size, dev)
+        res = measure(parent, load_model(ck, dev), probe, args.num_tokens, args.batch_size, dev, grow)
         np.savez(f, **res)
         print(json.dumps({"ckpt": str(ck), "median_rho_1": float(np.nanmedian(res["rho_1"])),
                           "median_c_12": float(np.nanmedian(res["c_12"])) if np.isfinite(res["c_12"]).any() else None,

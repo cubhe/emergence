@@ -11,7 +11,8 @@ and reads the output-weight norms |v_j|, |v_{j+n}| from the checkpoint. Output:
 std_a, std_b, vnorm_a, vnorm_b, and n_tokens, plus the identity of the probe and checkpoint it came from
 (probe_* / ckpt_*: path, size, sha256; ckpt_step). An existing output is reused only if that identity and
 the token count match; older outputs without the identity fields are reused only if their token count
-matches and they are newer than the checkpoint. Forward passes use bf16 autocast on CUDA, as in training.
+matches and they are newer than the checkpoint and the probe. Forward passes use bf16 autocast on CUDA, as in
+training.
 """
 from __future__ import annotations
 
@@ -63,25 +64,42 @@ def probe_rows(lengths: np.ndarray, num_tokens: int) -> int:
     return min(len(lengths), int(np.searchsorted(np.cumsum(lengths), num_tokens)) + 1)
 
 
+# arrays measure() writes, and the identity fields written with them; an output without one of them is incomplete
+OUTPUT_KEYS = ("D", "D_half0", "D_half1", "freq_a", "freq_b", "std_a", "std_b", "vnorm_a", "vnorm_b", "n_tokens")
+IDENTITY_KEYS = ("probe_size", "probe_sha256", "ckpt_size", "ckpt_sha256", "ckpt_step")
+
+
 def check_existing(f: Path, ck: Path, ck_ident, probe_ident: dict, want_tokens: int) -> None:
     """Refuse to reuse f unless it was computed from this probe, token count and checkpoint. ck_ident is
-    called only when needed: hashing ~0.5 GB per checkpoint is wasted on older outputs, which have no hash."""
-    z = np.load(f)
-    if int(z["n_tokens"]) != want_tokens:
-        raise SystemExit(f"{f}: n_tokens {int(z['n_tokens'])} but this probe and --num-tokens give {want_tokens}; "
+    called only when needed: hashing ~0.5 GB per checkpoint is wasted on older outputs, which have no hash.
+    A damaged or incomplete f (e.g. an older output cut short by a killed job) is refused the same way, with a
+    message instead of a zip or key error."""
+    try:
+        with np.load(f) as z:             # closed on return: only the scalars below are read
+            files = set(z.files)
+            got = {k: z[k].item() for k in ("n_tokens", "probe_path", "ckpt_path") + IDENTITY_KEYS if k in files}
+    except Exception as e:
+        raise SystemExit(f"{f}: unreadable ({type(e).__name__}: {e}); delete it to recompute") from None
+    need = OUTPUT_KEYS + (IDENTITY_KEYS + ("probe_path", "ckpt_path") if "ckpt_sha256" in files else ())
+    missing = [k for k in need if k not in files]
+    if missing:
+        raise SystemExit(f"{f}: incomplete, no {', '.join(missing)}; delete it to recompute")
+    if int(got["n_tokens"]) != want_tokens:
+        raise SystemExit(f"{f}: n_tokens {int(got['n_tokens'])} but this probe and --num-tokens give {want_tokens}; "
                          "delete it to recompute")
-    if "ckpt_sha256" not in z.files:
-        # written before identities were stored: the token count is all it records; a checkpoint rewritten
-        # after the output was made would make the output stale
-        if f.stat().st_mtime < ck.stat().st_mtime:
-            raise SystemExit(f"{f}: older than its checkpoint {ck} and has no identity record; delete it to recompute")
+    if "ckpt_sha256" not in files:
+        # written before identities were stored: the token count is all it records; a checkpoint or a probe
+        # rewritten after the output was made (same path, same token count) would make the output stale
+        for what, src in (("checkpoint", ck), ("probe", Path(probe_ident["probe_path"]))):
+            if f.stat().st_mtime < src.stat().st_mtime:
+                raise SystemExit(f"{f}: older than its {what} {src} and has no identity record; delete it to recompute")
         print(json.dumps({"reused_unverified_legacy": str(f)}), flush=True)
         return
     want = {**probe_ident, **ck_ident()}
-    for k in ("probe_size", "probe_sha256", "ckpt_size", "ckpt_sha256", "ckpt_step"):
-        if z[k].item() != want[k]:
-            raise SystemExit(f"{f}: {k} {z[k].item()!r} differs from {want[k]!r} ({z['probe_path'].item()}, "
-                             f"{z['ckpt_path'].item()}); delete it to recompute")
+    for k in IDENTITY_KEYS:
+        if got[k] != want[k]:
+            raise SystemExit(f"{f}: {k} {got[k]!r} differs from {want[k]!r} ({got['probe_path']}, "
+                             f"{got['ckpt_path']}); delete it to recompute")
 
 
 def load_model(path: Path, device: torch.device) -> Transformer:

@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -231,3 +232,95 @@ def test_full_rank_unchanged_from_previous_implementation():
     assert not res["singular_lambda0"] and res["psd_projected"] == []
     np.testing.assert_allclose(res["r2"].numpy(), _R2_OLD, rtol=0, atol=1e-10)
     np.testing.assert_allclose(res["r2_excl"].numpy(), _R2_EXCL_OLD, rtol=0, atol=1e-10)
+
+
+def _projected(R):
+    lam, U = np.linalg.eigh(R)
+    return (U * np.clip(lam, 0, None)) @ U.T, lam[0]
+
+
+@pytest.mark.parametrize("delta, b", [(1e-7, 1e-3), (1e-6, 1e-3), (1e-5, 1e-2)])
+def test_indefinite_R_lambda0_equals_projected_exact_solution(delta, b):
+    """Neon R6/N1 case: lambda = 0 with an R that has a small negative eigenvalue (float32 partial sums). Features
+    x0, x1, x2 = 0.8 x0 + b x1, x3; target 0 is x1 and excludes it, so the refit must recover x1 through x2,
+    whose residual variance given x0 (~b^2) is far above the rank tolerance but not far above |eigenvalue|.
+    Fed to pstrf unprojected, the negative residual variance cancelled it and r2_excl fell to ~0.13 instead of
+    0.99. The moments are built so that the exact solution for the projected R is unique: the fit
+    cross-covariances lie in its range and the eval moments are the projected fit moments."""
+    Sig = np.array([[1.0, 0.3, 0.0], [0.3, 1.0, 0.2], [0.0, 0.2, 1.0]])     # base variables z0, z1, z3
+    T_ = np.array([[1, 0, 0], [0, 1, 0], [0.8, b, 0], [0, 0, 1.0]])         # features from base
+    cxx0 = T_ @ Sig @ T_.T
+    null = np.linalg.eigh(cxx0)[1][:, 0]
+    cxx = cxx0 - delta * np.outer(null, null)                                 # one eigenvalue -delta
+    ty = np.array([[0, 1, 0], [1, 0, 1.0]]).T                                 # targets z1, z0 + z3
+    vy = np.diag(ty.T @ Sig @ ty) + 0.01
+    sd = np.sqrt(np.diag(cxx))
+    R = cxx / np.outer(sd, sd)
+    Rp, min_eig = _projected(R)
+    v = np.linalg.eigh(R)[1][:, 0]
+    r = (T_ @ Sig @ ty) / sd[:, None]
+    r -= np.outer(v, v @ r)
+    t = lambda x: torch.from_numpy(np.asarray(x, dtype=np.float64))
+    fit = {"n": t(1e3), "mx": t(np.zeros(4)), "my": t(np.zeros(2)), "cxx": t(cxx), "cxy": t(r * sd[:, None]),
+           "vy": t(vy)}
+    ev = fit | {"cxx": t(Rp * np.outer(sd, sd))}
+    res = ridge_r2(fit, ev, [0.0, 1e-2], torch.tensor([1, -1]))
+    assert min_eig < 0 and res["singular_lambda0"] and res["psd_projected"] == [0.0]
+    np.testing.assert_allclose(res["min_eig"], min_eig, rtol=1e-6)
+
+    def exact(j, drop):
+        keep = [k for k in range(4) if k != drop]
+        A = Rp[np.ix_(keep, keep)]
+        return r[keep, j] @ np.linalg.pinv(A, rcond=1e-12, hermitian=True) @ r[keep, j] / vy[j]
+
+    for key in ("r2", "r2_excl"):
+        assert torch.isfinite(res[key]).all()
+    for j, drop in ((0, 1), (1, None)):
+        np.testing.assert_allclose(res["r2"][0, j].item(), exact(j, None), rtol=0, atol=1e-8)
+        np.testing.assert_allclose(res["r2_excl"][0, j].item(), exact(j, drop), rtol=0, atol=1e-8)
+    assert res["r2_excl"][0, 0] > 0.98                                       # x1 recovered through x2
+
+
+def test_float32_moments_indefinite_lambda0_projected():
+    """The same through FoldMoments: float32 partial sums of exactly dependent features leave R with an eigenvalue
+    of about -1e-7 for some seeds; the first such seed is used. r2_excl of target 0 (x1 removed; then R_p minus x1
+    is invertible, so the solution is unique) and r2 (x2, the copy pstrf drops, removed) equal the exact solutions
+    for the projected R computed here in float64; before projection was added they differed by up to 0.08."""
+    for seed in range(40):
+        rng = np.random.default_rng(seed)
+        n = 20000
+        Z = rng.standard_normal((n, 3))
+        Z[:, 1] += 0.3 * Z[:, 0]
+        X = (np.c_[Z[:, 0], Z[:, 1], 0.8 * Z[:, 0] + 1e-3 * Z[:, 1], Z[:, 2]] * np.array([1.0, 2.0, 0.5, 3.0])
+             + np.array([1.0, -2.0, 0.5, 4.0]))
+        Y = np.c_[Z[:, 1], Z[:, 0] + Z[:, 2]] + 0.1 * rng.standard_normal((n, 2))
+        fold = rng.integers(0, 2, n)
+        fm = FoldMoments(2, 4, 2, "cpu", total_device="cpu", flush_every=3)
+        for idx in np.array_split(np.arange(n), 9):
+            fm.update(torch.from_numpy(X[idx]).float(), torch.from_numpy(Y[idx]).float(), torch.from_numpy(fold[idx]))
+        fit, ev = fm.pooled([0]), fm.pooled([1])
+        cxx, cxy = fit["cxx"].numpy(), fit["cxy"].numpy()
+        sd = np.sqrt(np.diag(cxx))
+        R, r = cxx / np.outer(sd, sd), cxy / sd[:, None]
+        if int(torch.linalg.cholesky_ex(torch.from_numpy(R))[1]) != 0 and np.linalg.eigvalsh(R)[0] < 0:
+            break
+    else:
+        pytest.fail("no seed gave an indefinite R")
+    res = ridge_r2(fit, ev, [0.0], torch.tensor([1, -1]))
+    Rp, min_eig = _projected(R)
+    assert res["singular_lambda0"] and res["psd_projected"] == [0.0] and res["min_eig"] < 0
+    dmx, dmy = (ev["mx"] - fit["mx"]).numpy(), (ev["my"] - fit["my"]).numpy()
+    ezz, ezy = ev["cxx"].numpy() + np.outer(dmx, dmx), ev["cxy"].numpy() + np.outer(dmx, dmy)
+    eyy, vy = ev["vy"].numpy() + dmy ** 2, ev["vy"].numpy()
+
+    def exact(drop):
+        keep = [k for k in range(4) if k != drop]
+        w = np.zeros((4, 2))
+        w[keep] = np.linalg.solve(Rp[np.ix_(keep, keep)], r[keep])
+        u = w / sd[:, None]
+        return 1 - (eyy - 2 * (u * ezy).sum(0) + (u * (ezz @ u)).sum(0)) / vy
+
+    assert torch.isfinite(res["r2"]).all() and torch.isfinite(res["r2_excl"]).all()
+    np.testing.assert_allclose(res["r2_excl"][0, 0].item(), exact(1)[0], rtol=0, atol=1e-6)
+    np.testing.assert_allclose(res["r2"][0].numpy(), exact(2), rtol=0, atol=1e-6)
+    np.testing.assert_allclose(res["r2_excl"][0, 1].item(), res["r2"][0, 1].item(), rtol=0, atol=0)

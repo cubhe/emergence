@@ -122,7 +122,8 @@ def test_divergence_legacy_output(tmp_path, monkeypatch, capsys):
     probe, out = make_probe(tmp_path / "probe.npz"), tmp_path / "out"
     out.mkdir()
     f = out / "center__step000010__probe.npz"
-    np.savez(f, D=np.zeros((2, 16)), n_tokens=np.array(int(LENGTHS.sum())))     # old format: no identity
+    np.savez(f, **{k: np.zeros((2, 16)) for k in pdv.OUTPUT_KEYS if k != "n_tokens"},
+             n_tokens=np.array(int(LENGTHS.sum())))                         # old format: no identity
     run_div(monkeypatch, [ck], probe, out)
     assert "reused_unverified_legacy" in capsys.readouterr().out
     assert "ckpt_sha256" not in np.load(f).files
@@ -200,7 +201,7 @@ def test_drift_expanded_rho_old_matches_hand_computation(tmp_path):
     probe = dict(np.load(make_probe(tmp_path / "probe.npz")))
     child = expanded_child(parent, drift=0.05)
     assert [[w.shape[0] for w in b.ffn.up_w] for b in child.blocks] == [[16, 16], [16, 16]]
-    res = p0b_drift.measure(parent, child, probe, 10_000, 4, torch.device("cpu"))
+    res = p0b_drift.measure(parent, child, probe, 10_000, 4, torch.device("cpu"), "expand")
     ap, ac = acts(parent, probe), acts(child, probe)
     n = 16
     want = np.array([[np.corrcoef(ap[l][:, j], ac[l][:, j])[0, 1] for j in range(n)] for l in range(2)])
@@ -215,7 +216,7 @@ def test_drift_expanded_rho_old_matches_hand_computation(tmp_path):
 def test_drift_expanded_at_growth_is_parent():
     parent = tiny()
     probe = {"tokens": np.random.default_rng(0).integers(1, 97, (6, 16)).astype(np.uint16), "lengths": LENGTHS}
-    res = p0b_drift.measure(parent, expanded_child(parent, drift=0.0), probe, 10_000, 4, torch.device("cpu"))
+    res = p0b_drift.measure(parent, expanded_child(parent, drift=0.0), probe, 10_000, 4, torch.device("cpu"), "expand")
     np.testing.assert_allclose(res["rho_1"], 1.0, atol=1e-6)            # zero new columns: old neurons unchanged
 
 
@@ -226,4 +227,84 @@ def test_drift_refuses_other_layouts():
     assert half.blocks[0].ffn.width == 16                               # width n, but not B's layout
     probe = {"tokens": np.ones((1, 4), dtype=np.uint16), "lengths": np.array([4])}
     with pytest.raises(SystemExit, match="expects"):
-        p0b_drift.measure(parent, half, probe, 10, 1, torch.device("cpu"))
+        p0b_drift.measure(parent, half, probe, 10, 1, torch.device("cpu"), "expand")
+
+
+
+# ---- p0b_divergence: legacy outputs also checked against the probe; damaged outputs refused with a message ----
+
+def test_divergence_legacy_output_older_than_probe(tmp_path, monkeypatch):
+    (tmp_path / "center").mkdir()
+    ck = split_ckpt(tmp_path / "center" / "step000010.pt")
+    probe, out = make_probe(tmp_path / "probe.npz"), tmp_path / "out"
+    out.mkdir()
+    f = out / "center__step000010__probe.npz"
+    np.savez(f, **{k: np.zeros((2, 16)) for k in pdv.OUTPUT_KEYS if k != "n_tokens"},
+             n_tokens=np.array(int(LENGTHS.sum())))
+    t = f.stat().st_mtime
+    make_probe(probe, seed=1)                                       # same path and token count, other tokens
+    os.utime(probe, (t + 100, t + 100))
+    with pytest.raises(SystemExit, match="older than its probe"):
+        run_div(monkeypatch, [ck], probe, out)
+
+
+@pytest.mark.parametrize("damage, match", [("garbage", "unreadable"), ("truncated", "unreadable"),
+                                           ("no_half", "incomplete, no D_half0"),
+                                           ("no_ident", "incomplete, no ckpt_step")])
+def test_divergence_damaged_output_is_refused(tmp_path, monkeypatch, damage, match):
+    (tmp_path / "center").mkdir()
+    ck = split_ckpt(tmp_path / "center" / "step000010.pt")
+    probe, out = make_probe(tmp_path / "probe.npz"), tmp_path / "out"
+    run_div(monkeypatch, [ck], probe, out)
+    f = out / "center__step000010__probe.npz"
+    with np.load(f) as z:
+        full = {k: z[k] for k in z.files}
+    if damage == "garbage":
+        f.write_bytes(b"not an npz")
+    elif damage == "truncated":
+        f.write_bytes(f.read_bytes()[: f.stat().st_size // 2])
+    else:
+        drop = "D_half0" if damage == "no_half" else "ckpt_step"
+        np.savez(f, **{k: v for k, v in full.items() if k != drop})
+    with pytest.raises(SystemExit, match=match):
+        run_div(monkeypatch, [ck], probe, out)
+
+
+# ---- p0b_drift: kind of checkpoint from its growth record ----
+
+def run_drift(monkeypatch, parent, ckpts, probe, out):
+    argv = ["p0b_drift.py", "--parent", str(parent), "--ckpts", *map(str, ckpts), "--probe", str(probe),
+            "--out", str(out), "--num-tokens", "10000", "--batch-size", "4", "--device", "cpu"]
+    monkeypatch.setattr(sys, "argv", argv)
+    p0b_drift.main()
+
+
+def test_drift_uses_growth_record(tmp_path, monkeypatch):
+    """Neon R6/N1 item 4: a model trained from scratch at width 2n (group C: grow none, one block of 2n per layer)
+    has the layout of a split and used to be measured as one; the recorded grow decides now."""
+    probe = make_probe(tmp_path / "probe.npz")
+    m = tiny()
+    parent = save_ckpt(tmp_path / "trunk.pt", m, build_optimizer(m, OC), "none")
+    for d in ("C", "center"):
+        (tmp_path / d).mkdir()
+    c = tiny(seed=1, d_ff=32)
+    c_ck = save_ckpt(tmp_path / "C" / "step000010.pt", c, build_optimizer(c, OC), "none")
+    with pytest.raises(SystemExit, match="grow='none', FFN blocks \\[\\[32\\], \\[32\\]\\]"):
+        run_drift(monkeypatch, parent, [c_ck], probe, tmp_path / "out")
+    assert not list((tmp_path / "out").glob("*.npz"))
+    run_drift(monkeypatch, parent, [split_ckpt(tmp_path / "center" / "step000010.pt")], probe, tmp_path / "out")
+    with np.load(tmp_path / "out" / "center__step000010__probe.npz") as z:
+        assert np.isfinite(z["c_12"]).all() and np.isfinite(z["rho_2"]).all()
+
+
+def test_drift_refuses_mismatched_parent_and_layers():
+    probe = {"tokens": np.ones((1, 4), dtype=np.uint16), "lengths": np.array([4])}
+    parent = tiny()
+    with pytest.raises(SystemExit, match="layers"):                    # zip would truncate to the parent's 2
+        p0b_drift.measure(parent, tiny(n_layers=3), probe, 10, 1, torch.device("cpu"), "none")
+    grown = tiny(d_ff=8)
+    expand(grown, build_optimizer(grown, OC), OC, [0, 1], n_new=8, seed=1, step=7, warmup_len=1)
+    with pytest.raises(SystemExit, match="expects a parent with one FFN block"):
+        p0b_drift.measure(grown, parent, probe, 10, 1, torch.device("cpu"), "none")
+    with pytest.raises(SystemExit, match="grow=None"):                  # no growth record at all
+        p0b_drift.measure(parent, tiny(), probe, 10, 1, torch.device("cpu"), None)
