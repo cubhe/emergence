@@ -79,6 +79,13 @@ def summary(res):
             + f"。按登记判据记“{d['statement']}”")
     if d["status"] != "consistent":
         return text + "。"
+    return text + addendum_text(res)
+
+
+def addendum_text(res):
+    """The addendum (or why there is none), the common-drift reference and the note of a consistent statement."""
+    d = res["decision"]
+    text = ""
     rhos = "；".join(f"种子 {s}：" + "、".join(f"{RHO_LABEL[x]} = {f(d['rho'][f'{s}_{x}'], 3)}" for x in ds.RHO_STATS)
                     for s in SEEDS)
     if d["addendum"] is None:
@@ -90,6 +97,13 @@ def summary(res):
     if d["note"]:
         text += f"各 ρ_x 与同种子、同侧 ρ_m 之差的绝对值都 < {d['rho_m_tol']:g}，注明“{ds.NOTE}”。"
     return text
+
+
+def measured_offset(x):
+    """The data offset that every checkpoint of D records in args and identity alike (no record counts as 0, as in
+    the check), else None."""
+    vals = {str(0 if v[k] is None else v[k]) for v in x["d_checkpoints"].values() for k in ("args", "identity")}
+    return int(vals.pop()) if len(vals) == 1 and next(iter(vals)).isdigit() else None
 
 
 def header_lines(res, source):
@@ -135,10 +149,13 @@ def check_rows(res):
         rec = lambda v: " / ".join("无记录" if v[k] is None else str(v[k]) for k in ("args", "identity"))
         offs = sorted({rec(v) for v in x["d_checkpoints"].values()})
         ex = sorted({rec(v) for v in x["existing_checkpoints"].values()})
+        off = measured_offset(x)
+        read = ("D 的各检查点偏移记录不一致，不给读批范围" if off is None
+                else f"D 读第 {res['grown_step'] + off:,}–{res['final'] - 1 + off:,} 批")
         rows.append(["(iii)", s, "D 读的最小批号大于已有运行读过的最大批号",
                      f"D 的 {len(x['d_checkpoints'])} 个检查点 data_offset（args / identity）：{'；'.join(offs)}；"
                      f"主干、A、R 的 {len(x['existing_checkpoints'])} 个检查点：{'；'.join(ex)}（无记录者写于该选项之前，按 0 计）；"
-                     f"D 读第 {x['d_min_batch']:,}–{x['d_max_batch']:,} 批，已有运行最大批号 {x['existing_max_batch']:,}",
+                     f"{read}，已有运行最大批号 {x['existing_max_batch']:,}",
                      yes(x["passed"]) + ("" if x["enforced"] else "（干跑：不强制）")])
     for s in SEEDS:
         x = c.get("iv", {}).get(s)
@@ -329,7 +346,8 @@ def render(res, source, allow_dry_run=False):
     if res["decision"]["status"] == "check_failed":
         return "\n".join(L), head
     L += [f"## 判定（第 {res['final']:,} 步，主对 (R,D)，主样本）", ""] + decision_table(res)
-    L += [f"判定：{res['decision']['statement']}。", ""]
+    L += [f"判定：{res['decision']['statement']}"
+          + (addendum_text(res) if res["decision"]["status"] == "consistent" else "。"), ""]
     L += ["## 扣底噪的线性比值 ρ", "",
           "ρ = (x(P) − x₀(P)) / (x(A,R) − x₀(A,R))，x 为实测中位数，x₀ 为置换中位数的中位数；同一样本、同一步。"
           "ρ_x 取 |cos(Δv⊥)|、|cos(Δw⊥)|、|Corr(r)|；ρ_m,v、ρ_m,w 为共同漂移 m 的同样比值（参照，不是上限）；"

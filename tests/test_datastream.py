@@ -114,6 +114,17 @@ def test_pair_statistics_equals_2g_step_statistics():
     sub, _ = ds.pair_statistics(ds.unit_vectors(trunks, la), ds.unit_vectors(trunks, lr), corr, common,
                                 np.random.default_rng(0), 100, names=ds.S_STATS)
     assert set(sub["null"]) == set(ds.S_STATS) and sub["null"]["S_w"] == s["null"]["S_w"]
+    # check (v)'s observed medians without the permutations: bitwise the pooled observed medians
+    ua, ur = ds.unit_vectors(trunks, la), ds.unit_vectors(trunks, lr)
+    obs = ds.observed_medians(ua, ur, corr, common)
+    assert obs == {x: s["null"][x]["observed"] for x in ds.S_STATS}
+    assert ds.observed_medians(ua, ur, corr, common, names=list(ds.STATS)) == {x: s["null"][x]["observed"]
+                                                                               for x in ds.STATS}
+    one = np.zeros_like(common)
+    one[:, 0] = True                              # no layer with two parents: undefined, as pair_statistics
+    assert ds.observed_medians(ua, ur, corr, one) == {"S_w": None, "S_a": None}
+    assert ds.pair_statistics(ua, ur, corr, one, np.random.default_rng(0), 100, names=ds.S_STATS)[0]["null"] == {
+        "S_w": None, "S_a": None}
 
 
 def test_shared_directions_across_three_branches():
@@ -282,6 +293,16 @@ def test_decide_branches():
     assert ds.decide(_result(rho=0.9, rho_m=0.75))["note"] is False                 # |0.9 - 0.75| >= 0.1
     rm = {"0_v": 0.95, "0_w": 0.85, "1_v": 0.85, "1_w": 0.95}
     assert ds.decide(_result(rho=0.9, rho_m=rm))["note"] is True
+    # each rho_x against the rho_m of its own side: |cos(dv)| -> v; |cos(dw)| and |Corr| -> w
+    sided = {f"{s}_{x}": r for s in SEEDS for x, r in (("abs_cos_v_perp", 0.88), ("abs_cos_w_perp", 0.52),
+                                                        ("abs_corr_p", 0.51))}
+    d = ds.decide(_result(rho=sided, rho_m={f"{s}_{side}": m for s in SEEDS for side, m in (("v", 0.85), ("w", 0.5))}))
+    assert (d["addendum_key"], d["note"]) == ("both", True)
+    assert ds.decide(_result(rho=sided, rho_m={f"{s}_{side}": m for s in SEEDS
+                                               for side, m in (("v", 0.5), ("w", 0.85))}))["note"] is False
+    # |rho_x - rho_m| == 0.1 exactly (0.2 - 0.1 == 0.1 in binary): not < 0.1; one ulp closer: < 0.1
+    assert 0.2 - 0.1 == ds.RHO_M_TOL and ds.decide(_result(rho=0.2, rho_m=0.1))["note"] is False
+    assert ds.decide(_result(rho=0.2, rho_m=float(np.nextafter(0.1, 1.0))))["note"] is True
     d = ds.decide(_result(rho={f"{s}_{x}": None if x == "abs_corr_p" else 0.9 for s in SEEDS for x in ds.RHO_STATS}))
     assert d["status"] == "consistent" and d["addendum_key"] is None and d["addendum"] is None and d["note"] is None
     assert ds.decide(_result(rho_m=None))["note"] is None
@@ -491,17 +512,36 @@ def test_checks_stop_the_analysis(built):
     r = ds.run_analyze(root, acts, tmp / "x4", tmp / "bad_ref.json")
     assert r["decision"]["status"] == "check_failed" and r["checks"]["failed"] == ["(iv) 种子 1"]
     assert r["checks"]["iv"]["1"]["steps"]["2"]["mismatch"] == ["/null/S_w/observed"] and r["seeds"] == {}
+    assert r["checks"]["v"] == {}                                                # (v) only after (iv) passed
+    # (iv): every checkpoint of 2g's list is checked, not only those this run loads
+    ref = json.loads((tmp / "g_an/result.json").read_text())
+    extra = next(p for p in ref["checkpoints"] if "/seed1/" in p).replace(".pt", "_unused.pt")
+    ref["checkpoints"][extra] = "0" * 64
+    (tmp / "extra_ref.json").write_text(json.dumps(ref))
+    r = ds.run_analyze(root, acts, tmp / "x4b", tmp / "extra_ref.json")
+    assert r["checks"]["failed"] == ["(iv) 种子 1"] and r["checks"]["iv"]["1"]["n_mismatch"] == 0
+    assert r["checks"]["iv"]["1"]["same_inputs"]["checkpoints"] is False
+    assert r["checks"]["iv"]["0"]["same_inputs"]["checkpoints"] is True
+    # the acts run must list the checkpoints it read (trunk; A, R, D at the steps)
+    res0 = json.loads((tmp / "acts0/result.json").read_text())
+    (tmp / "acts0_short").mkdir()
+    for f in (tmp / "acts0").iterdir():
+        (tmp / "acts0_short" / f.name).write_bytes(f.read_bytes())
+    trunk_path = str(gs.checkpoint_path(root, 0, "B", pd.grown_step()))
+    del res0["checkpoints"][trunk_path]
+    (tmp / "acts0_short/result.json").write_text(json.dumps(res0))
+    with pytest.raises(ValueError, match="not among the checkpoints of the acts run"):
+        ds.run_analyze(root, [tmp / "acts0_short", acts[1]], tmp / "x4c", tmp / "g_an/result.json")
     # (v): (A,R) on the main sample not positive
-    real = ds.pair_statistics
+    real = ds.observed_medians
 
     def negated(*a, **k):
-        s, arr = real(*a, **k)
-        if k.get("names") == ds.S_STATS:
-            s["null"]["S_a"]["observed"] = -abs(s["null"]["S_a"]["observed"])
-        return s, arr
-    mp.setattr(ds, "pair_statistics", negated)
+        v = real(*a, **k)
+        v["S_a"] = -abs(v["S_a"])
+        return v
+    mp.setattr(ds, "observed_medians", negated)
     r = ds.run_analyze(root, acts, tmp / "x5", tmp / "g_an/result.json")
-    mp.setattr(ds, "pair_statistics", real)
+    mp.setattr(ds, "observed_medians", real)
     assert r["checks"]["failed"] == ["(v) 种子 0", "(v) 种子 1"] and r["decision"]["status"] == "check_failed"
     md, head = report.render(json.loads((tmp / "x5/result.json").read_text()), tmp / "x5/result.json")
     assert head.startswith("核验未通过（(v) 种子 0、(v) 种子 1）") and "## 判定" not in md and "未通过" in md
@@ -525,6 +565,7 @@ def test_dry_run_d_as_a(built):
         report.render(json.loads((tmp / "dry_an/result.json").read_text()), tmp / "dry_an/result.json")
     md, _ = report.render(json.loads((tmp / "dry_an/result.json").read_text()), tmp / "dry_an/result.json", True)
     assert "**干跑**" in md and "（干跑：不强制）" in md
+    assert "D 读第 1–2 批" in md and "D 读第 3–4 批" not in md          # the offset A's checkpoints record (none: 0)
 
 
 def test_report(built, tmp_path, monkeypatch):
@@ -546,6 +587,11 @@ def test_report(built, tmp_path, monkeypatch):
     assert "nan" not in md.lower() and "None" not in md
     for title in ("## 核验", "## 扣底噪的线性比值 ρ", "## 样本", "## (A,D)", "## 萎缩对", "## D 的噪声印记", "## 训练日志的 eval_loss"):
         assert title in md
+    verdict = md.split("\n## 判定")[1].split("\n## ")[0]                 # the verdict section repeats the summary's tail
+    assert f"判定：{d['statement']}；" in verdict and f"追加“{d['addendum']}”" in verdict and "并列共同漂移参照" in verdict
+    assert ("注明“" + ds.NOTE + "”") in verdict if d["note"] else ds.NOTE not in verdict
+    assert "D 读第 3–4 批" in md                                       # grown step 1 + OFF 2 to FINAL - 1 + OFF
+    assert set(stored["blas_threads"]) == {"OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"}
     monkeypatch.setattr(sys, "argv", ["report", "--result", str(path), "--out", str(tmp_path / "r.md"),
                                       "--summary", str(tmp_path / "s.txt")])
     report.main()

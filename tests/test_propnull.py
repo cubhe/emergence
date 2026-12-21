@@ -184,3 +184,24 @@ def test_report_rejects_tampering(tmp_path, monkeypatch):
     result["seeds"]["1"]["steps"][str(MID)]["items"]["B-center"]["contrasts"]["never-near"]["ratio"] += 1e-4
     with pytest.raises(ValueError, match="never-near"):
         rpn.validate(result)
+
+
+def test_report_checks_the_registered_layout(tmp_path, monkeypatch):
+    """last_target, frequency_edges and n_docs are asserted against the registered values (511, [10, 100, 1000],
+    2048; the synthetic run patches n_docs), not only for consistency with each other."""
+    assert (gs.LENGTH - 1, list(pn.dif.FREQUENCY_EDGES)) == (511, [10, 100, 1000])
+    assert gs.N_DOCS == 2048
+    gains, extra = synthetic(tmp_path, monkeypatch, "mixed")
+    clean = json.dumps(pn.analyze(gains, extra))
+    rpn.validate(json.loads(clean))
+    for key, value, match in (("last_target", 510, "last_target"),
+                              ("frequency_edges", [10, 100, 2000], "frequency_edges")):
+        result = json.loads(clean)
+        result["settings"][key] = value
+        with pytest.raises(ValueError, match=match):
+            rpn.validate(result)
+    result = json.loads(clean)                   # n_docs and n_targets changed together: still caught
+    result["n_docs"] += 1
+    result["n_targets"] = result["n_docs"] * 384
+    with pytest.raises(ValueError, match="n_docs"):
+        rpn.validate(result)

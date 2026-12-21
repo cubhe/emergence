@@ -369,7 +369,7 @@ def share_verdict(seeds):
     groups = []
     for g in range(N_GROUPS):
         cells = [r[g] for r in rows]
-        if all(c["ci"] is not None for c in cells):
+        if all(c["diff"] is not None and c["ci"] is not None for c in cells):
             for sign, ok in ((1, all(c["diff"] > 0 and c["ci"][0] > 0 for c in cells)),
                              (-1, all(c["diff"] < 0 and c["ci"][1] < 0 for c in cells))):
                 if ok:

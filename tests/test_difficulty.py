@@ -219,6 +219,8 @@ def test_share_verdict():
     assert dif.share_verdict(seeds)["key"] == "compatible"
     seeds["1"]["shares"]["other_seed"]["reference"]["center_rep"][7]["ci"] = None
     assert dif.share_verdict(seeds)["key"] == "compatible"
+    seeds["1"]["shares"]["other_seed"]["reference"]["center_rep"][7].update(diff=None, ci=[.001, .02])  # N3: no point
+    assert dif.share_verdict(seeds)["key"] == "compatible"
 
 
 @pytest.mark.parametrize("sign", [1, -1])
@@ -249,6 +251,9 @@ def test_share_table_column_follows_the_verdict_rule(tmp_path, monkeypatch):
     cell = result["seeds"]["0"]["shares"]["other_seed"]["reference"]["center"][0]
     assert cell["ci"][0] > 0 and cell["diff"] > 0
     cell["diff"] = -cell["diff"]
+    assert never not in dif.share_verdict(result["seeds"])["groups"]
+    assert never_row().endswith("| 否 |")
+    cell["diff"] = None                          # N3: a missing point estimate with an interval: no TypeError
     assert never not in dif.share_verdict(result["seeds"])["groups"]
     assert never_row().endswith("| 否 |")
 

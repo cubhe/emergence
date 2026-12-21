@@ -43,6 +43,21 @@ def test_sum_corr_is_the_direct_correlation():
                                rtol=1e-12)
 
 
+def test_sum_corr_edge_cases():
+    """A constant copy (s = 0, its rho and c_12 NaN as CopyPairMoments writes them): the live copy's rho; both
+    constant, or c_12 = -1 with equal scales (a constant sum): NaN; round-off below 0 under the root is clipped."""
+    nan = np.nan
+    got = rde.sum_corr(np.array([0.7, nan, nan, 0.5, 0.3]), np.array([nan, -0.4, nan, -0.5, 0.2]),
+                       np.array([2.0, 0.0, 0.0, 1.5, 1.0]), np.array([0.0, 3.0, 0.0, 1.5, 1.0]),
+                       np.array([nan, nan, nan, -1.0, -1.0 - 1e-15]))
+    assert got[0] == 0.7 and got[1] == -0.4 and np.isnan(got[2:]).all()
+    # the defined cases are unchanged (the earlier formula)
+    p, a1, a2 = copies(np.random.default_rng(5), (20,))
+    r1, r2, s1, s2, c = corr(a1, p), corr(a2, p), a1.std(-1), a2.std(-1), corr(a1, a2)
+    earlier = (r1 * s1 + r2 * s2) / np.sqrt(s1 ** 2 + s2 ** 2 + 2 * c * s1 * s2)
+    assert np.array_equal(rde.sum_corr(r1, r2, s1, s2, c), earlier)
+
+
 def make_runs(root):
     """Drift (and, for the split branches, divergence) files of both seeds and probes; the expected sums."""
     rng = np.random.default_rng(1)
@@ -107,7 +122,7 @@ def test_summarize_copy_sum_and_counts(runs):
 
 
 @pytest.mark.parametrize("what, match", [("n_tokens", "n_tokens"), ("c_12", "c_12 differs"),
-                                         ("nan", "c_12 differs"), ("identity", "records")])
+                                         ("nan", "c_12 differs"), ("identity", "records"), ("seed", "records")])
 def test_divergence_must_match_drift(runs, what, match):
     make_runs(runs)
     div = runs / "seed0/divergence" / f"center__step{STEPS[0]:06d}__{rde.PROBES[0]}.npz"
@@ -121,8 +136,11 @@ def test_divergence_must_match_drift(runs, what, match):
     elif what == "nan":
         D[1, 3] = np.nan
         resave(div, D=D)
-    else:                                    # a divergence file that records another step
-        resave(div, ckpt_step=np.array(STEPS[1]), ckpt_path=np.array(f"/x/center/step{STEPS[1]:06d}.pt"),
+    elif what == "identity":                 # a divergence file that records another step
+        resave(div, ckpt_step=np.array(STEPS[1]), ckpt_path=np.array(f"/x/seed0/center/step{STEPS[1]:06d}.pt"),
+               probe_path=np.array(f"/x/{rde.PROBES[0]}.npz"))
+    else:                                    # ... or the same branch, step and probe of the other seed
+        resave(div, ckpt_step=np.array(STEPS[0]), ckpt_path=np.array(f"/x/seed1/center/step{STEPS[0]:06d}.pt"),
                probe_path=np.array(f"/x/{rde.PROBES[0]}.npz"))
     with pytest.raises(ValueError, match=match):
         rde.summarize(runs)
@@ -131,7 +149,7 @@ def test_divergence_must_match_drift(runs, what, match):
 def test_divergence_identity_when_recorded(runs):
     make_runs(runs)
     div = runs / "seed0/divergence" / f"center__step{STEPS[0]:06d}__{rde.PROBES[0]}.npz"
-    resave(div, ckpt_step=np.array(STEPS[0]), ckpt_path=np.array(f"/x/center/step{STEPS[0]:06d}.pt"),
+    resave(div, ckpt_step=np.array(STEPS[0]), ckpt_path=np.array(f"/x/seed0/center/step{STEPS[0]:06d}.pt"),
            probe_path=np.array(f"/x/{rde.PROBES[0]}.npz"))
     rde.summarize(runs)
 
@@ -163,6 +181,7 @@ def test_main_writes_provenance_and_columns(runs, tmp_path, monkeypatch):
     assert s["script_sha256"] == hashlib.sha256(Path(rde.__file__).read_bytes()).hexdigest()
     assert s["plan_sha256"] == hashlib.sha256((rde.REPO / "docs/PLAN.md").read_bytes()).hexdigest()
     assert len(s["git_head"]) == 40 and set(s["git_head"]) <= set("0123456789abcdef")
+    assert isinstance(s["git_modified"], list) and all(isinstance(x, str) for x in s["git_modified"])
     assert s["min_freq"] == rde.MIN_FREQ and s["c12_tol"] == rde.C12_TOL
     md = out_md.read_text()
     assert md.count("| center 副本和 | center_rep 副本和 |") == 2 * len(rde.PROBES)

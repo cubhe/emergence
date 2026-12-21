@@ -132,7 +132,8 @@ def provenance() -> dict:
                 git_head=head, git_modified=modified,
                 source_sha256={s: gs.sha256(REPO / s) for s in SOURCES},
                 started_utc=pd._now(), slurm_job_id=os.getenv("SLURM_JOB_ID"), python=sys.version,
-                numpy=np.__version__, torch=torch.__version__)
+                numpy=np.__version__, torch=torch.__version__,
+                blas_threads={k: os.getenv(k) for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")})
 
 
 def branches(d_branch: str = D_BRANCH) -> dict:
@@ -232,6 +233,23 @@ def pair_statistics(ux: list, uy: list, corr: list, mask: np.ndarray, rng, n_per
             pooled = None
         summary["null"][name] = pooled
     return summary, arrays
+
+
+def observed_medians(ux: list, uy: list, corr: list, mask: np.ndarray, names=S_STATS) -> dict:
+    """The pooled observed medians of pair_statistics without its permutation null: the same arithmetic over the
+    layers with at least two parents in the sample; None for a statistic when there is no such layer."""
+    obs = []
+    for layer in range(len(ux)):
+        a, r = ux[layer], uy[layer]
+        idx = np.flatnonzero(mask[layer])
+        if len(idx) < 2:
+            continue
+        row = {"cos_" + k: np.einsum("ij,ij->i", a[k], r[k]) for k in a}
+        row |= {k: np.diag(m).copy() for k, m in corr[layer].items()}
+        obs.append({k: v[idx] for k, v in row.items()})
+    if not obs:
+        return {x: None for x in names}
+    return {x: pd._num(pd._median(np.concatenate([STATS[x](o) for o in obs]))) for x in names}
 
 
 def excess(r) -> float | None:
@@ -685,6 +703,8 @@ def run_analyze(root: Path, acts_dirs: list, out: Path, ref_path: Path = REF_2G,
             a = acts[seed][1]["checkpoints"]
             if str(path) in a and a[str(path)] != sha_cache[path]:
                 raise ValueError(f"{path}: differs from the checkpoint used by the acts run")
+            if str(path) not in a and (role == "B" or step in pd.STEPS):     # the acts run read these
+                raise ValueError(f"{path}: not among the checkpoints of the acts run (another --root?)")
         result["checkpoints"][str(path)] = sha_cache[path]
         return ck
 
@@ -733,7 +753,7 @@ def run_analyze(root: Path, acts_dirs: list, out: Path, ref_path: Path = REF_2G,
     if failed:
         return finish(failed)
 
-    # ---- (iv): 2g on its own sample; (v): (A,R) on the main sample at FINAL
+    # ---- (iv): 2g on its own sample
     for seed in pd.SEEDS:
         s = str(seed)
         trunk = trunks[seed]
@@ -752,18 +772,11 @@ def run_analyze(root: Path, acts_dirs: list, out: Path, ref_path: Path = REF_2G,
             d = json_diff(got, want)
             d["divergence_files_equal"] = all(ref["divergence_files"].get(f) == sha for f, sha in files2g.items())
             checks["iv"][s]["steps"][str(step)] = d
-            if step == pd.FINAL:
-                eff, act, _ = branch_masks(root, seed, step, layers, br)
-                ua, ur = unit_vectors(trunk, layers["A"]), unit_vectors(trunk, layers["R"])
-                main = sample_masks(eff, act)["main"]
-                summ, _ = pair_statistics(ua, ur, corr["AR"], main, np.random.default_rng(pd.RNG_SEED), pd.N_PERM,
-                                          names=S_STATS)
-                v = {x: summ["null"][x]["observed"] if summ["null"][x] else None for x in S_STATS}
-                checks["v"][s] = dict(step=pd.FINAL, observed=v, n=sum(summ["counts"]),
-                                      passed=all(x is not None and x > 0 for x in v.values()))
             del layers, corr, raw
-        ck_shas = {p: sha for p, sha in result["checkpoints"].items() if p in ref["checkpoints"]}
-        same_inputs["checkpoints"] = all(ref["checkpoints"][p] == sha for p, sha in ck_shas.items()) and bool(ck_shas)
+        seed_dir = gs.checkpoint_path(root, seed, "B", g).parent.parent
+        ref_shas = {p: sha for p, sha in ref["checkpoints"].items() if Path(p).parent.parent == seed_dir}
+        same_inputs["checkpoints"] = bool(ref_shas) and all(result["checkpoints"].get(p) == sha
+                                                            for p, sha in ref_shas.items())
         c = checks["iv"][s]
         parts = [c["grown"]] + list(c["steps"].values())
         c["same_inputs"] = same_inputs
@@ -775,6 +788,18 @@ def run_analyze(root: Path, acts_dirs: list, out: Path, ref_path: Path = REF_2G,
     failed = [f"(iv) 种子 {s}" for s in map(str, pd.SEEDS) if not checks["iv"][s]["passed"]]
     if failed:
         return finish(failed)
+
+    # ---- (v): (A,R) on the main sample at FINAL, observed medians only
+    for seed in pd.SEEDS:
+        trunk = trunks[seed]
+        layers = {name: pd.ffn_arrays(load(seed, name, pd.FINAL)) for name in NAMES}
+        corr, _, _ = acts_step(acts[seed][0], pd.FINAL, len(trunk), len(trunk[0][0]), pairs=("AR",))
+        eff, act, _ = branch_masks(root, seed, pd.FINAL, layers, br)
+        main = sample_masks(eff, act)["main"]
+        v = observed_medians(unit_vectors(trunk, layers["A"]), unit_vectors(trunk, layers["R"]), corr["AR"], main)
+        checks["v"][str(seed)] = dict(step=pd.FINAL, observed=v, n=int(main.sum()),
+                                      passed=all(x is not None and x > 0 for x in v.values()))
+        del layers, corr
     failed = [f"(v) 种子 {s}" for s in map(str, pd.SEEDS) if not checks["v"][s]["passed"]]
     if failed:
         return finish(failed)

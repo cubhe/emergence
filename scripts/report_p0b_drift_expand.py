@@ -42,14 +42,22 @@ def load_divergence(runs: Path, seed: int, branch: str, step: int, probe: str):
 
 
 def sum_corr(rho_1, rho_2, s_1, s_2, c_12):
-    """Corr(a1 + a2, p) from rho_c = Corr(a_c, p), the standard deviations s_c of a_c and c_12 = Corr(a1, a2)."""
-    return (rho_1 * s_1 + rho_2 * s_2) / np.sqrt(s_1 ** 2 + s_2 ** 2 + 2 * c_12 * s_1 * s_2)
+    """Corr(a1 + a2, p) from rho_c = Corr(a_c, p), the standard deviations s_c of a_c and c_12 = Corr(a1, a2).
+    A constant copy (s_c = 0; its rho_c and c_12 undefined) adds a constant: the other copy's rho. The variance of
+    the sum is clipped at 0 against round-off; a sum of zero variance (both copies constant, or c_12 = -1 with
+    s_1 = s_2) is undefined (NaN)."""
+    var = np.clip(s_1 ** 2 + s_2 ** 2 + 2 * c_12 * s_1 * s_2, 0, None)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(var > 0, (rho_1 * s_1 + rho_2 * s_2) / np.sqrt(var), np.nan)
+    out = np.where((s_1 > 0) & (s_2 == 0), rho_1, out)
+    return np.where((s_1 == 0) & (s_2 > 0), rho_2, out)
 
 
-def check_same_source(z, d, f, fd, branch, step, probe):
+def check_same_source(z, d, f, fd, branch, step, probe, seed=None):
     """Drift file z (f) and divergence file d (fd) must come from the same checkpoint and probe tokens: the same
     token count, the copies' correlation c_12 = 1 - D to round-off (with the same undefined pairs), and, where the
-    divergence file records its sources, this branch, step and probe. Neither file has a checkpoint hash."""
+    divergence file records its sources, this branch, step, probe and (given seed) seed directory. Neither file has
+    a checkpoint hash."""
     if int(z["n_tokens"]) != int(d["n_tokens"]):
         raise ValueError(f"{f}: n_tokens {int(z['n_tokens'])}, but {fd}: {int(d['n_tokens'])}")
     c, c_div = z["c_12"], 1 - d["D"]
@@ -57,7 +65,8 @@ def check_same_source(z, d, f, fd, branch, step, probe):
             or np.nanmax(np.abs(c - c_div), initial=0.0) > C12_TOL):
         raise ValueError(f"{f}: c_12 differs from 1 - D of {fd}: not the same checkpoint and probe tokens")
     if "ckpt_step" in d and (int(d["ckpt_step"]) != step or Path(str(d["ckpt_path"])).parent.name != branch
-                             or Path(str(d["probe_path"])).stem != probe):
+                             or Path(str(d["probe_path"])).stem != probe
+                             or (seed is not None and Path(str(d["ckpt_path"])).parent.parent.name != f"seed{seed}")):
         raise ValueError(f"{fd}: records {d['ckpt_path']} (step {d['ckpt_step']}) and {d['probe_path']}")
 
 
@@ -83,7 +92,7 @@ def summarize(runs: Path):
                         row[b + "_max"] = float(np.nanmedian(np.fmax(r1, r2)))
                         d, fd = load_divergence(runs, seed, b, step, probe)
                         files[str(fd)] = hashlib.sha256(fd.read_bytes()).hexdigest()
-                        check_same_source(z, d, f, fd, b, step, probe)
+                        check_same_source(z, d, f, fd, b, step, probe, seed)
                         s = sum_corr(r1, r2, d["std_a"][keep], d["std_b"][keep], z["c_12"][keep])
                         row[b + "_sum"] = float(np.nanmedian(s))
                         row["n_" + b] = int(np.isfinite(r1).sum() + np.isfinite(r2).sum())    # both copies
@@ -134,7 +143,10 @@ def main():
     plan = hashlib.sha256((REPO / "docs/PLAN.md").read_bytes()).hexdigest()
     head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True, text=True,
                           check=True).stdout.strip()
-    a.json.write_text(json.dumps(dict(script_sha256=script, plan_sha256=plan, git_head=head, min_freq=MIN_FREQ,
+    modified = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"],
+                              capture_output=True, text=True, check=True).stdout.splitlines()
+    a.json.write_text(json.dumps(dict(script_sha256=script, plan_sha256=plan, git_head=head, git_modified=modified,
+                                      min_freq=MIN_FREQ,
                                       c12_tol=C12_TOL, inputs=files, rows=rows), indent=1))
     a.md.write_text(render(rows, a.json) + "\n")
 

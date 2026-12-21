@@ -293,7 +293,7 @@ def share_tables(result, var, margins=None):
     rows = []
     for g, m, label in groups:
         cells = [result["seeds"][seed]["shares"][var]["reference"][pert][g] for seed, pert in cols]
-        same = all(c["ci"] is not None for c in cells) and (
+        same = all(c["diff"] is not None and c["ci"] is not None for c in cells) and (
             all(c["diff"] > 0 and c["ci"][0] > 0 for c in cells) or all(c["diff"] < 0 and c["ci"][1] < 0 for c in cells))
         rows.append([group_label(dict(margin=m, label=label)),
                      *(estimate(c, "diff", 100, 2) for c in cells), "是" if same else "否"])

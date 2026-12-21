@@ -99,11 +99,13 @@ def validate(result):
                     decision_items=list(pn.DECISION_ITEMS),
                     contrasts={k: [GS.DISTANCES[i] for i in v] for k, v in pn.CONTRASTS.items()},
                     margins={m: list(labels) for m, labels in pn.MARGINS}, difficulty="other_seed",
+                    last_target=GS.LENGTH - 1, frequency_edges=list(pn.dif.FREQUENCY_EDGES),
                     main_alpha=pn.MAIN_ALPHA, desc_alpha=pn.DESC_ALPHA,
                     bootstrap_reps=GS.REPLICATES, bootstrap_seed=GS.RNG_SEED)
     bad = [k for k, v in expected.items() if s.get(k) != v]
     require(not bad, f"unexpected settings {bad}")
     n = result["n_targets"]
+    require(result["n_docs"] == GS.N_DOCS, f"n_docs {result['n_docs']} != {GS.N_DOCS}")
     require(n == result["n_docs"] * (s["last_target"] + 1 - s["first_target"]), "number of targets")
     require(set(result["seeds"]) == set(SEEDS), "seeds")
     for seed in SEEDS:
