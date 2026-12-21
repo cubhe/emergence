@@ -6,7 +6,10 @@ Data: uint16 token files (scripts/prepare_fineweb_edu.py, train split). Every fi
 consecutive non-overlapping chunks of ctx + 1 tokens; one permutation of all chunks (seeded by
 --data-seed) fixes the order, and batch k holds chunks perm[k*B:(k+1)*B]. The data cursor is therefore
 the step count: a run resumed at step t, and every branch started from a trunk checkpoint at step t,
-reads the same batches t, t+1, ... (single pass, no repetition).
+reads the same batches t, t+1, ... (single pass, no repetition). --data-offset o shifts the cursor: step t
+reads batch t + o, so that a branch (started at trunk step t: batches t+o, t+o+1, ...) can be given a data
+stream disjoint from the trunk's and the other branches'. The offset is part of the run identity (a resume
+cannot change it) but not of the data signature (a branch with an offset starts from an offset-0 trunk).
 
 Checkpoints: <out>/ckpt_latest.pt (rolling, every --ckpt-every steps and at exit) and
 <out>/step{t:06d}.pt for --save-steps. A run whose ckpt_latest.pt exists resumes from it. Otherwise
@@ -48,9 +51,12 @@ class ChunkData:
     Batch k is a function of (files, ctx, batch, seed, k) only. Rows are read with os.pread on a thread
     pool (pread releases the GIL; random 2 KB reads from GPFS are latency-bound, ~1.5 s per 64-row batch
     when done one at a time), and the next `ahead` batches are read in the background. workers=0 reads
-    serially in the calling thread."""
+    serially in the calling thread. get(k) returns batch k + offset (default 0)."""
 
-    def __init__(self, files: list[Path], ctx: int, batch: int, seed: int, workers: int = 16, ahead: int = 2):
+    def __init__(self, files: list[Path], ctx: int, batch: int, seed: int, workers: int = 16, ahead: int = 2,
+                 offset: int = 0):
+        if offset < 0:
+            raise ValueError(f"offset {offset} < 0")
         self.fds = [os.open(f, os.O_RDONLY) for f in files]
         counts = [os.fstat(fd).st_size // 2 // (ctx + 1) for fd in self.fds]
         self.file_of = np.repeat(np.arange(len(files), dtype=np.int32), counts)
@@ -60,13 +66,15 @@ class ChunkData:
         self.rows = ThreadPoolExecutor(workers) if workers > 0 else None
         self.prefetch = ThreadPoolExecutor(1) if workers > 0 and ahead > 0 else None
         self.ahead, self.pending = ahead, {}
+        self.offset = offset
 
     @property
     def n_batches(self) -> int:
         return len(self.perm) // self.batch
 
     def get(self, k: int) -> torch.Tensor:
-        """(batch, ctx + 1) int64 tokens of batch k."""
+        """(batch, ctx + 1) int64 tokens of batch k + offset."""
+        k += self.offset                  # from here on k is the batch number (prefetch keys included)
         if k >= self.n_batches:
             raise IndexError(f"batch {k} beyond the single pass ({self.n_batches} batches)")
         fut = self.pending.pop(k, None)
@@ -100,13 +108,17 @@ def token_files(path: Path) -> list[Path]:
     return files
 
 
-# Arguments that fix what a run is: its starting weights and growth. Data and optimizer settings are checked
-# separately (signature, optim_cfg). All growth parameters count even when --grow does not use them, so that
-# the args saved in a checkpoint never disagree with the weights.
-IDENTITY_ARGS = ("init_seed", "data_seed", "vocab_size", "d_model", "n_layers", "n_heads", "d_ff", "width_mult", "ctx",
-                 "grow", "split_eps", "split_mode", "split_delta", "reset_moments", "noise_seed", "new_warmup_frac",
-                 "expand_keep_old_lr")
+# Arguments that fix what a run is: its starting weights, growth and data offset. Data and optimizer settings are
+# checked separately (signature, optim_cfg; data_offset is not in the signature: a branch may differ from its parent).
+# All growth parameters count even when --grow does not use them, so that the args saved in a checkpoint never
+# disagree with the weights.
+IDENTITY_ARGS = ("init_seed", "data_seed", "data_offset", "vocab_size", "d_model", "n_layers", "n_heads", "d_ff",
+                 "width_mult", "ctx", "grow", "split_eps", "split_mode", "split_delta", "reset_moments", "noise_seed",
+                 "new_warmup_frac", "expand_keep_old_lr")
 PARENT_FIELDS = ("parent_step", "parent_size", "parent_sha256")
+# Identity arguments added after checkpoints had been written: a checkpoint without one (in its identity or its saved
+# args) ran with this value, which therefore counts as verified.
+IDENTITY_DEFAULTS = {"data_offset": 0}
 # Arguments a branch inherits with its parent's weights: growth changes only model_cfg.ffn_blocks, so the structure
 # must equal the parent's model_cfg (and, on resume, the checkpoint's own); init_seed and width_mult must equal the
 # parent's identity or saved args. Otherwise the recorded identity would contradict the weights.
@@ -158,7 +170,9 @@ def identity_from_args(saved_args: dict, now: dict) -> tuple[dict, list[str]]:
     ident, missing = {}, []
     for k, v in now.items():
         s = saved_args.get(k)
-        if s is None:
+        if s is None and k in IDENTITY_DEFAULTS:
+            ident[k] = IDENTITY_DEFAULTS[k]
+        elif s is None:
             missing.append(k)
         elif k == "init_from":
             if s == "None":
@@ -294,6 +308,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--eval-every", type=int, default=500)
     ap.add_argument("--init-seed", type=int, default=0)
     ap.add_argument("--data-seed", type=int, default=0)
+    ap.add_argument("--data-offset", type=int, default=0, help="step t reads batch t + offset (disjoint branches)")
     ap.add_argument("--stop-step", type=int, default=None, help="exit after this many total steps (default: all)")
     ap.add_argument("--save-steps", type=int, nargs="*", default=[])
     ap.add_argument("--ckpt-every", type=int, default=500)
@@ -324,6 +339,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--deterministic", action="store_true")
     ap.add_argument("--device", default=None, help="default: cuda if available")
     args = ap.parse_args(argv)
+    if args.data_offset < 0:
+        ap.error("--data-offset must be >= 0")
 
     if args.deterministic:
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
@@ -387,6 +404,7 @@ def main(argv: list[str] | None = None) -> None:
                 unchecked += [k for k in INHERITED_ARGS if k not in unchecked]
             # identities saved by the previous version merged the unchecked values in: take them out again
             saved = {k: v for k, v in saved.items() if k not in unchecked}
+            saved = IDENTITY_DEFAULTS | saved       # saved before these fields existed: the run used the default
         cfg = ck["model_cfg"]
         bad = [k for k in STRUCTURE_ARGS if cfg.get(k) != getattr(args, k)]
         if bad:
@@ -455,7 +473,7 @@ def main(argv: list[str] | None = None) -> None:
                   "resume_history": [launch | {"kind": "start", "at_step": step}], "clip_stats": new_clip_stats(step)}
         save(latest, model, opt, step, oc, args_dict, extra)
 
-    data = ChunkData(files, model.cfg.ctx, args.batch, args.data_seed)
+    data = ChunkData(files, model.cfg.ctx, args.batch, args.data_seed, offset=args.data_offset)
     eval_data = ChunkData(token_files(args.eval_data), model.cfg.ctx, args.batch, 0) if args.eval_data else None
     stop = min(args.stop_step or oc.total_steps, oc.total_steps)
     log = open(args.out / "log.jsonl", "a")

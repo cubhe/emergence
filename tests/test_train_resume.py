@@ -356,3 +356,130 @@ def test_accumulate_propagates_nan():
         T.accumulate(acc, {"loss": loss, "grad_norm": g, "clipped": g > 1.0})
     assert acc["steps"] == 4 and acc["n_clipped"] == 1                   # NaN > clip is False, as in train_steps
     assert all(math.isnan(acc[k]) for k in ("max_grad_norm", "max_loss", "min_loss"))   # a diverged step stays visible
+
+
+@pytest.mark.parametrize("workers", [0, 16])
+def test_chunk_data_offset_reads_shifted_batches(tmp_path, workers):
+    """get(t) with offset o is batch t + o of the offset-0 stream, also through the prefetch queue."""
+    data = tmp_path / "train.bin"
+    write_tokens(data)
+    o = 7
+    base = T.ChunkData([data], 16, 4, 0, workers=workers)
+    shifted = T.ChunkData([data], 16, 4, 0, workers=workers, offset=o)
+    assert shifted.n_batches == base.n_batches
+    assert torch.equal(shifted.get(0), base.get(o))
+    if workers:
+        assert set(shifted.pending) == {o + 1, o + 2}        # prefetch keys are batch numbers, offset included
+    for t in range(1, 12):                                   # in step order
+        assert torch.equal(shifted.get(t), base.get(t + o)), t
+    last = base.n_batches - 1 - o                            # bounds are checked on t + o
+    assert torch.equal(shifted.get(last), base.get(last + o))
+    with pytest.raises(IndexError, match=f"batch {base.n_batches} beyond the single pass"):
+        shifted.get(last + 1)
+    with pytest.raises(ValueError):
+        T.ChunkData([data], 16, 4, 0, offset=-1)
+
+
+def test_branch_with_data_offset_reads_shifted_stream_and_resumes_bitwise(tmp_path, trunk, capsys):
+    data, parent = trunk
+    a = split_args(parent, 17) + ["--data-offset", "5"]
+    T.main(common(tmp_path / "A1", data) + a + ["--stop-step", "11"])
+    T.main(common(tmp_path / "A2", data) + a + ["--stop-step", "7"])
+    capsys.readouterr()
+    T.main(common(tmp_path / "A2", data) + a + ["--stop-step", "11"])
+    assert "warning:" not in capsys.readouterr().out
+    c1, c2 = latest(tmp_path / "A1"), latest(tmp_path / "A2")
+    assert_same_weights(c1, c2)
+    assert c1["extra"]["identity"] == c2["extra"]["identity"] and c2["extra"]["identity"]["data_offset"] == 5
+    assert "identity_unverified" not in c2["extra"]
+    # the data signature does not hold the offset: the branch started from the offset-0 trunk
+    assert c2["extra"]["data"] == torch.load(parent, map_location="cpu", weights_only=False)["extra"]["data"]
+    # step t read batch t + 5 of the offset-0 stream: replay the grown checkpoint with an explicit shift
+    model, opt, step, oc, _ = T.load(tmp_path / "A1" / "grown_step000006.pt", torch.device("cpu"))
+    base = T.ChunkData([data], 16, 4, 0)
+    shifted = type("Shifted", (), {"get": lambda self, k: base.get(k + 5)})()
+    T.train_steps(model, opt, oc, shifted, step, 11, torch.device("cpu"))
+    for k, v in model.state_dict().items():
+        assert torch.equal(c1["model"][k], v), k
+    # the same branch at offset 0 sees other batches
+    T.main(common(tmp_path / "B", data) + split_args(parent, 17) + ["--stop-step", "11"])
+    cb = latest(tmp_path / "B")
+    assert any(not torch.equal(cb["model"][k], c1["model"][k]) for k in c1["model"])
+
+
+def test_resume_refuses_changed_data_offset(tmp_path, trunk):
+    data, parent = trunk
+    out = tmp_path / "A"
+    T.main(common(out, data) + split_args(parent, 17) + ["--data-offset", "5", "--stop-step", "7"])
+    with pytest.raises(SystemExit, match="data_offset: saved 5, now 0"):
+        T.main(common(out, data) + split_args(parent, 17) + ["--stop-step", "9"])
+    with pytest.raises(SystemExit, match="data_offset: saved 5, now 6"):
+        T.main(common(out, data) + split_args(parent, 17) + ["--data-offset", "6", "--stop-step", "9"])
+    ck = latest(out)                                  # nothing was written by the refused launches
+    assert ck["step"] == 7 and len(ck["extra"]["resume_history"]) == 1
+    # a run from scratch (offset 0) cannot take an offset on resume either
+    with pytest.raises(SystemExit, match="data_offset: saved 0, now 3"):
+        T.main(common(tmp_path / "trunk", data) + ["--data-offset", "3", "--stop-step", "8"])
+    with pytest.raises(SystemExit):
+        T.main(common(tmp_path / "C", data) + ["--data-offset", "-1"])
+    assert not (tmp_path / "C").exists()
+
+
+def test_checkpoint_without_data_offset_counts_as_offset_zero(tmp_path, trunk, capsys):
+    """Checkpoints written before --data-offset existed ran with offset 0: (a) no stored identity and no data_offset
+    in the saved args; (b) a stored identity without the key. Both resume as verified offset 0 (no warning, not in
+    identity_unverified) and refuse another offset. (c) A branch from such a parent may take any offset."""
+    data, parent = trunk
+    a = split_args(parent, 17)
+    T.main(common(tmp_path / "ref", data) + a + ["--stop-step", "9"])
+    ref = latest(tmp_path / "ref")
+
+    def strip(p: Path, keep_identity: bool) -> None:
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        del ck["args"]["data_offset"]
+        if keep_identity:
+            del ck["extra"]["identity"]["data_offset"]
+        else:
+            ck["extra"] = {"data": ck["extra"]["data"]}
+        torch.save(ck, p)
+
+    for case, keep_identity in (("a", False), ("b", True)):
+        out = tmp_path / case
+        T.main(common(out, data) + a + ["--stop-step", "7"])
+        strip(out / "ckpt_latest.pt", keep_identity)
+        with pytest.raises(SystemExit, match="data_offset: saved 0, now 2"):
+            T.main(common(out, data) + a + ["--data-offset", "2", "--stop-step", "9"])
+        capsys.readouterr()
+        T.main(common(out, data) + a + ["--stop-step", "9"])
+        warn = [line for line in capsys.readouterr().out.splitlines() if line.startswith("warning:")]
+        ck = latest(out)
+        ex = ck["extra"]
+        assert ex["identity"]["data_offset"] == 0
+        assert "data_offset" not in ex.get("identity_unverified", {})
+        assert "data_offset" not in ex["identity_meta"].get("unchecked", [])
+        assert_same_weights(ref, ck)
+        if keep_identity:                             # (b): nothing else is missing either
+            assert not warn and "identity_unverified" not in ex and ex["identity"] == ref["extra"]["identity"]
+        else:                                         # (a): only the parent fingerprint, never saved in args
+            assert len(warn) == 1 and "data_offset" not in warn[0]
+            assert set(ex["identity_meta"]["unchecked"]) == set(T.PARENT_FIELDS)
+    # (a) for a run from scratch: no warning at all
+    T.main(common(tmp_path / "S", data) + ["--stop-step", "3"])
+    strip(tmp_path / "S" / "ckpt_latest.pt", keep_identity=False)
+    capsys.readouterr()
+    T.main(common(tmp_path / "S", data) + ["--stop-step", "4"])
+    assert "warning:" not in capsys.readouterr().out
+    ex = latest(tmp_path / "S")["extra"]
+    assert ex["identity"]["data_offset"] == 0 and "identity_unverified" not in ex
+    # (c) a branch with an offset from a parent written before --data-offset existed
+    old = tmp_path / "old_parent.pt"
+    old.write_bytes(parent.read_bytes())
+    strip(old, keep_identity=False)
+    capsys.readouterr()
+    T.main(common(tmp_path / "C", data) + split_args(old, 17) + ["--data-offset", "5", "--stop-step", "7"])
+    T.main(common(tmp_path / "C", data) + split_args(old, 17) + ["--data-offset", "5", "--stop-step", "8"])
+    assert "warning:" not in capsys.readouterr().out
+    ex = latest(tmp_path / "C")["extra"]
+    assert ex["identity"]["data_offset"] == 5 and "identity_unverified" not in ex
+    with pytest.raises(SystemExit, match="data_offset: saved 5, now 0"):
+        T.main(common(tmp_path / "C", data) + split_args(old, 17) + ["--stop-step", "9"])
