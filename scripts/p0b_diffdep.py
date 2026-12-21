@@ -52,6 +52,7 @@ ZERO_TOL = 1e-6
 REPRO_TOL = gst.JUMP_TOL          # clean forward against the stored 2e NLL of the same checkpoint
 BATCH, HEAD_ROWS = 32, 2048       # as in p0b_gain_scores.score
 RESAMPLE_SEED, DIRECTION_SEED = 0, 1
+VNORM_RTOL = 1e-5                 # divergence-file |v| against the checkpoint, as in p0b_direction.py
 
 
 class Pairs:
@@ -273,15 +274,20 @@ def divergence_path(root, seed, branch, step):
     return root / "runs/p0b" / f"seed{seed}" / "divergence" / f"{branch}__step{step:06d}__{PROBE}.npz"
 
 
-def load_masks(path, ckpt, n_layers, n):
+def load_masks(path, ckpt, n_layers, n, norms):
     """Effective pairs (2c) of one branch and step. These files carry no checkpoint hash, so they must be
-    newer than the checkpoint (the rule p0b_divergence.py applies to such outputs)."""
+    newer than the checkpoint (the rule p0b_divergence.py applies to such outputs), and their output-weight
+    norms vnorm_a / vnorm_b must match the checkpoint's |v| (norms: [n_layers, 2n]), as p0b_direction.py
+    checks: the divergence file of another checkpoint would give another mask."""
     if path.stat().st_mtime < ckpt.stat().st_mtime:
         raise ValueError(f"{path} is older than {ckpt}")
     with np.load(path) as f:
         stats = {k: f[k] for k in f.files}
     if stats["D"].shape != (n_layers, n):
         raise ValueError(f"{path}: D has shape {stats['D'].shape}, expected {(n_layers, n)}")
+    for key, want in (("vnorm_a", norms[:, :n]), ("vnorm_b", norms[:, n:])):
+        if stats[key].shape != want.shape or not np.allclose(stats[key], want, rtol=VNORM_RTOL, atol=0):
+            raise ValueError(f"{path}: {key} does not match the checkpoint {ckpt}")
     return effective(stats), int(stats["n_tokens"])
 
 
@@ -367,7 +373,8 @@ def run(root, gains, out, seeds, steps, device):
             masks = np.ones((len(model.blocks), n), dtype=bool)   # copies identical: every pair
         else:
             div = divergence_path(root, seed, branch, step)
-            masks, n_tokens = load_masks(div, path, len(model.blocks), n)
+            norms = np.stack([blk.ffn.weights()[2].detach().float().norm(dim=0).cpu().numpy() for blk in model.blocks])
+            masks, n_tokens = load_masks(div, path, len(model.blocks), n, norms)
             result["sources"][str(seed)]["divergence"][str(div)] = dict(sha256=gs.sha256(div), n_tokens=n_tokens)
         print(f"seed {seed}, {branch} {step}: {masks.sum(axis=1).tolist()} pairs, "
               f"elapsed {time.monotonic() - start:.1f}s", flush=True)

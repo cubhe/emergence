@@ -317,6 +317,7 @@ def _tree(tmp_path, monkeypatch, grown_spread=0.0):
     monkeypatch.setattr(gs, "PROBE_SHA256", gs.sha256(probe))
     train = data / "train/000_00000.bin"
     rng.integers(0, 37, 3 * 64 * 17).astype(np.uint16).tofile(train)
+    vnorm = {}                                    # the split checkpoints' |v|, as p0b_divergence.py records them
     for seed in (0, 1):
         sig = dict(data_seed=100 + seed, batch=64, micro_batch=16, deterministic=True,
                    files=[[train.name, train.stat().st_size]])
@@ -329,6 +330,8 @@ def _tree(tmp_path, monkeypatch, grown_spread=0.0):
                     model = trunk(seed + 10 * (step - 1))
                 elif branch.startswith("center"):
                     model = split_model(seed, noise, grown_spread if step == 1 else 0.1 * step)
+                    vnorm[seed, branch, step] = np.stack([blk.ffn.weights()[2].detach().norm(dim=0).numpy()
+                                                          for blk in model.blocks])
                 else:
                     model = Transformer(ModelConfig(**CFG.to_dict() | dict(ffn_blocks=[[N, N]] * 2)))
                     model.init_weights(torch.Generator().manual_seed(noise + step))
@@ -343,7 +346,7 @@ def _tree(tmp_path, monkeypatch, grown_spread=0.0):
                 np.savez(dd.divergence_path(tmp_path, seed, branch, step), D=np.full((2, N), 0.3),
                          D_half0=np.full((2, N), 0.3), D_half1=np.full((2, N), 0.3), freq_a=freq,
                          freq_b=np.full((2, N), 0.5), std_a=np.ones((2, N)), std_b=np.ones((2, N)),
-                         vnorm_a=np.ones((2, N), np.float32), vnorm_b=np.ones((2, N), np.float32),
+                         vnorm_a=vnorm[seed, branch, step][:, :N], vnorm_b=vnorm[seed, branch, step][:, N:],
                          n_tokens=np.array(1000))
         gs.run(tmp_path, tmp_path / "gains" / f"seed{seed}", seed, torch.device("cpu"))
     return tmp_path / "gains"
@@ -384,6 +387,9 @@ def test_synthetic_run_and_report(tmp_path, monkeypatch):
                     assert b["contrasts"]["a-c"]["L1"]["all"]["mean"] == pytest.approx(ac.mean())
     with pytest.raises(FileExistsError):
         dd.run(tmp_path, gains, out, [0], (3,), torch.device("cpu"))
+    # the registered settings, but for the batch and first target this module patches
+    assert {k: v for k, v in saved["settings"].items() if rep.SETTINGS[k] != v} == dict(first_target=4, batch=4)
+    monkeypatch.setattr(rep, "SETTINGS", saved["settings"])
 
     # per-seed runs give the same numbers; the report merges them
     parts = [dd.run(tmp_path, gains, tmp_path / f"part{s}", [s], (3, 2), torch.device("cpu")) for s in (0, 1)]
@@ -395,8 +401,8 @@ def test_synthetic_run_and_report(tmp_path, monkeypatch):
     md = rep.render(merged, ["part0/result.json", "part1/result.json"])
     combined = rep.render(rep.merge([saved]), ["part0/result.json", "part1/result.json"])
 
-    def strip(text):          # only the run record (devices, timings) differs
-        return [line for line in text.split("\n") if not line.startswith("运行记录")]
+    def strip(text):          # only the run record (devices, timings) and each run's git status differ
+        return [line for line in text.split("\n") if not line.startswith(("运行记录", "运行时工作区"))]
     assert strip(md) == strip(combined) and md != combined
     assert "B−A" not in md and "B-A" not in md
     b = saved["results"]["1"]["3"]["center_rep"]
@@ -405,6 +411,23 @@ def test_synthetic_run_and_report(tmp_path, monkeypatch):
         assert rep.est(row) in md
     assert f"{b['conditions']['c_L1']['rms']['1']['change']:.4f}" in md
     assert "第 3 步：按重复距离分组" in md and "第 2 步：按重复距离分组" not in md
+    # single-layer groups (main step only): every condition's group mean [interval] / share, per layer
+    for name in ("重复距离", "训练频率（每百万）"):
+        assert md.count(f"第 3 步：按{name}分组（单层干预）") == 1 and f"第 2 步：按{name}分组（单层干预）" not in md
+    for layer in (0, 1):
+        for field, labels in (("distances", rep.DIST), ("frequencies", rep.FREQ)):
+            for g, label in enumerate(labels.values()):
+                cells = [b["conditions"][f"{k}_L{layer}"]["damage"][field][g] for k in rep.KIND]
+                row = ["1", "R", f"第 {layer} 层", label, rep.pct(cells[0]["share"]),
+                       *(f"{rep.est(x)} / {rep.pct(x['damage_share'])}" for x in cells)]
+                assert "| " + " | ".join(row) + " |" in md.split("\n")
+    # the run-time git status recorded in the JSON, once when the runs agree, else per run
+    status = [f"`{s}`" for s in saved["git_status"]] or ["无"]
+    line = next(x for x in md.split("\n") if x.startswith("运行时工作区"))
+    assert all(s in line for s in status) and "种子" not in line
+    merged["runs"][1]["git_status"] = ["?? other.py"]
+    line = rep.git_status_line(merged)
+    assert "种子 0：" in line and "种子 1：`?? other.py`" in line
 
     report = tmp_path / "report.md"
     for argv in (["--results", str(out / "result.json"), "--out", str(report)],
@@ -422,6 +445,22 @@ def test_synthetic_run_and_report(tmp_path, monkeypatch):
     bad["results"]["0"]["3"]["center"]["conditions"]["a_L0"]["damage"]["distances"][0]["contribution"] += 1e-3
     with pytest.raises(ValueError, match="contributions"):
         rep.validate(bad)
+    for key, value in (("alpha", 0.1), ("bootstrap_reps", 1000), ("zero_tol", 1e-5)):
+        bad = json.loads(json.dumps(saved))
+        bad["settings"][key] = value
+        with pytest.raises(ValueError, match="registered"):
+            rep.validate(bad)
+
+
+def test_report_settings_are_registered():
+    """PLAN 2h values and the constants p0b_diffdep.py records (FIRST_TARGET is patched in this module)."""
+    s = rep.SETTINGS
+    assert (s["first_target"], s["zero_tol"], s["bootstrap_reps"], s["bootstrap_seed"], s["alpha"]) == (128, 1e-6, 5000,
+                                                                                                         0, 0.05)
+    assert s == dict(first_target=128, zero_tol=dd.ZERO_TOL, repro_tol=dd.REPRO_TOL, batch=dd.BATCH,
+                     head_rows=dd.HEAD_ROWS, resample_seed=dd.RESAMPLE_SEED, direction_seed=dd.DIRECTION_SEED,
+                     bootstrap_reps=gst.REPLICATES, bootstrap_seed=gst.RNG_SEED, alpha=gst.ALPHA, probe=dd.PROBE,
+                     grown_pairs="all")
 
 
 def test_failed_growth_check_stops(tmp_path, monkeypatch):
@@ -442,4 +481,29 @@ def test_rejects_stale_divergence(tmp_path):
     ck.write_bytes(b"x")
     os.utime(div, (1, 1))
     with pytest.raises(ValueError, match="older"):
-        dd.load_masks(div, ck, 2, N)
+        dd.load_masks(div, ck, 2, N, np.ones((2, 2 * N), np.float32))
+
+
+def test_divergence_vnorm_must_match_checkpoint(tmp_path):
+    """The divergence file's |v| must be the checkpoint's (as in p0b_direction.py), else the mask is refused."""
+    ck, div = tmp_path / "ck.pt", tmp_path / "div.npz"
+    ck.write_bytes(b"x")
+    os.utime(ck, (1, 1))
+    norms = np.random.default_rng(0).uniform(0.5, 1.5, (2, 2 * N)).astype(np.float32)
+    stats = dict(D=np.full((2, N), 0.3), freq_a=np.full((2, N), 0.5), freq_b=np.full((2, N), 0.5),
+                 std_a=np.ones((2, N)), std_b=np.ones((2, N)), vnorm_a=norms[:, :N], vnorm_b=norms[:, N:],
+                 n_tokens=np.array(1000))
+    stats["freq_b"][1, 2] = 0.001
+    np.savez(div, **stats)
+    masks, n_tokens = dd.load_masks(div, ck, 2, N, norms * (1 + 1e-6))      # within VNORM_RTOL
+    np.testing.assert_array_equal(masks, effective(stats))
+    assert n_tokens == 1000 and masks.sum() == 2 * N - 1
+    for key, col in (("vnorm_a", 1), ("vnorm_b", N + 1)):
+        other = norms.copy()
+        other[1, col] *= 1 + 1e-4
+        with pytest.raises(ValueError, match=f"{key} does not match the checkpoint"):
+            dd.load_masks(div, ck, 2, N, other)
+    with pytest.raises(ValueError, match="vnorm_a does not match the checkpoint"):     # copies swapped
+        dd.load_masks(div, ck, 2, N, np.concatenate([norms[:, N:], norms[:, :N]], axis=1))
+    with pytest.raises(ValueError, match="vnorm_b does not match the checkpoint"):     # another width
+        dd.load_masks(div, ck, 2, N, np.concatenate([norms, np.ones((2, 2), np.float32)], axis=1))

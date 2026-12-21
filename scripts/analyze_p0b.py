@@ -175,7 +175,8 @@ def confound(zc, zr, dc, dr, db, zg=None) -> dict:
       vnorm_parent: the parent's output-weight norm |v|, read as |v_1| + |v_2| of center right after growth
           (zg, its grown-step divergence file): copies v/2 +- eps with eps orthogonal to v and
           |eps| = eps_rel |v/2| per column, so the sum is |v| sqrt(1 + eps_rel^2), the same ranks as |v|.
-          None without zg."""
+          None without zg.
+    T2 addition (appended after those): the same two controls for the cross-branch Spearman of U."""
     ec, er = effective(zc), effective(zr)
     uc, ur = (1 - drift_partial(d["rho_1"], d["rho_2"], d["c_12"]) for d in (dc, dr))
     bdrift = 1 - np.clip(db["rho_1"], -1, 1) ** 2
@@ -183,7 +184,7 @@ def confound(zc, zr, dc, dr, db, zg=None) -> dict:
     out = {k: [] for k in ("D", "D_given_B", "Dc_vs_B", "U", "U_given_B", "atrophy_enrichment")}
     parent = {"D_given_freq_parent": dc["freq_parent"],
               "D_given_vnorm_parent": None if zg is None else zg["vnorm_a"] + zg["vnorm_b"]}
-    extra = {k: [] for k in parent}
+    extra = {k: [] for k in parent} | {k.replace("D_", "U_", 1): [] for k in parent}
     for l in range(m.shape[0]):
         k = m[l]
         if k.sum() > 2:
@@ -196,6 +197,7 @@ def confound(zc, zr, dc, dr, db, zg=None) -> dict:
             for name, z in parent.items():
                 if z is not None and (kz := k & np.isfinite(z[l])).sum() > 2:
                     extra[name].append(partial_spearman(zc["D"][l][kz], zr["D"][l][kz], z[l][kz]))
+                    extra[name.replace("D_", "U_", 1)].append(partial_spearman(uc[l][kz], ur[l][kz], z[l][kz]))
         ac, ar = ~ec[l], ~er[l]
         if ac.sum() * ar.sum() > 0:
             out["atrophy_enrichment"].append(float((ac & ar).sum() / (ac.sum() * ar.sum() / ac.size)))
@@ -365,6 +367,16 @@ def render(r: dict) -> str:
                          f"{f(x['spearman_Dc_vs_B_layer_median'])} | {f(x['spearman_U_layer_median'])} | "
                          f"{f(x['spearman_U_given_B_layer_median'])} | {x['n_atrophied'][0]:,} / {x['n_atrophied'][1]:,} | "
                          f"{f(x['atrophy_enrichment_layer_median'], 1)} |")
+            if any("spearman_U_given_freq_parent_layer_median" in x for x in cc.values()):   # T2 addition
+                L += ["", f"**描述（不改判定）：解耦度 U 的母体属性控制，{probe}**（上表的 D 只列了这两项控制，"
+                      "此表对 U 做同样两项：同一批共同有效对、同样的偏 Spearman 与控制量）", "",
+                      "| step | 对数 | U 跨分支 Spearman | 控制 B 漂移后 | 控制母体激活频率后 | 控制母体输出范数后 |",
+                      "|---:|---:|---:|---:|---:|---:|"]
+                for st, x in cc.items():
+                    L.append(f"| {st} | {x['n']:,} | {f(x['spearman_U_layer_median'])} | "
+                             f"{f(x['spearman_U_given_B_layer_median'])} | "
+                             f"{f(x.get('spearman_U_given_freq_parent_layer_median'))} | "
+                             f"{f(x.get('spearman_U_given_vnorm_parent_layer_median'))} |")
         for probe, d in s["describe"].items():
             L += ["", f"**{probe}**", "", "| 分支 | step | 有效对 / 全部 | D>0.2 比例 | D 中位数 | 分半 Spearman（层内中位数） |",
                   "|---|---:|---|---:|---:|---:|"]

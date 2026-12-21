@@ -293,8 +293,8 @@ def share_tables(result, var, margins=None):
     rows = []
     for g, m, label in groups:
         cells = [result["seeds"][seed]["shares"][var]["reference"][pert][g] for seed, pert in cols]
-        cis = [c["ci"] for c in cells]
-        same = all(ci is not None for ci in cis) and (all(ci[0] > 0 for ci in cis) or all(ci[1] < 0 for ci in cis))
+        same = all(c["ci"] is not None for c in cells) and (
+            all(c["diff"] > 0 and c["ci"][0] > 0 for c in cells) or all(c["diff"] < 0 and c["ci"][1] < 0 for c in cells))
         rows.append([group_label(dict(margin=m, label=label)),
                      *(estimate(c, "diff", 100, 2) for c in cells), "是" if same else "否"])
     out += _lines(f"### 份额差：减去 {item_label(result, s['reference'])} 的份额（百分点）",
@@ -340,7 +340,7 @@ def render(result, source):
              f"- 描述 2 在距离、训练频率、难度三个边际（共 {s['n_groups']} 组）上计算各组净贡献占总净收益的份额。"
              f"两个时点之差的训练频率取较晚时点（第 {start:,}→{end:,} 步用第 {end:,} 步）。"
              f"主对照为第 {end:,} 步 B−A（及 B−R）对 B({start})−B({end})。"
-             f"某组在两个种子、A 与 R 中区间都排除 0 且同号，记“{dif.SHARE_SENTENCES['different']}”，"
+             f"某组在两个种子、A 与 R 中区间都排除 0 且与点估计同号，记“{dif.SHARE_SENTENCES['different']}”，"
              f"否则记“{dif.SHARE_SENTENCES['compatible']}”。", "",
              *difficulty_table(result),
              *main_table(result, "other_seed", "## 主比较（判定依据）",

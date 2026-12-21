@@ -210,7 +210,8 @@ def test_share_verdict():
     seeds = _share_seeds((-.01, .01))
     assert dif.share_verdict(seeds) == dict(key="compatible", sentence="与普通续训谱形相容或未定", groups=[])
     for s, p in product(dif.SEEDS, dif.SHARE_TESTS):
-        seeds[s]["shares"]["other_seed"]["reference"][p][7]["ci"] = [.001, .02]  # 3 distances + 4 frequencies
+        cell = seeds[s]["shares"]["other_seed"]["reference"][p][7]  # 3 distances + 4 frequencies
+        cell["diff"], cell["ci"] = .01, [.001, .02]
     v = dif.share_verdict(seeds)
     assert v["key"] == "different" and v["sentence"] == "与恒定学习率续训的谱形不同"
     assert v["groups"] == [dict(margin="difficulty", label="Q1", sign=1)]
@@ -218,6 +219,38 @@ def test_share_verdict():
     assert dif.share_verdict(seeds)["key"] == "compatible"
     seeds["1"]["shares"]["other_seed"]["reference"]["center_rep"][7]["ci"] = None
     assert dif.share_verdict(seeds)["key"] == "compatible"
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_share_verdict_requires_point_estimate_sign(sign):
+    """N2 (Neon, item 5): intervals that exclude 0 with one sign are not enough when a point estimate has the
+    other sign (or is 0); the rule then matches main_verdict."""
+    seeds = _share_seeds((-.01, .01))
+    rows = [seeds[s]["shares"]["other_seed"]["reference"][p] for s, p in product(dif.SEEDS, dif.SHARE_TESTS)]
+    for r in rows:
+        r[2]["diff"], r[2]["ci"] = sign * .01, sorted([sign * .001, sign * .02])  # distance "far"
+    assert dif.share_verdict(seeds)["groups"] == [dict(margin="distance", label="far", sign=sign)]
+    for bad in (-sign * .001, 0.0):
+        rows[3][2]["diff"] = bad
+        assert dif.share_verdict(seeds) == dict(key="compatible", sentence="与普通续训谱形相容或未定", groups=[])
+
+
+def test_share_table_column_follows_the_verdict_rule(tmp_path, monkeypatch):
+    """The report's "四项同号且排除 0" column uses the same rule as share_verdict, point estimates included."""
+    gains, extra = synthetic(tmp_path, monkeypatch)
+    result = json.loads(json.dumps(dif.analyze(gains, extra)))
+    never = dict(margin="distance", label="never", sign=1)
+    assert never in dif.share_verdict(result["seeds"])["groups"]
+
+    def never_row():
+        rows = rp.share_tables(result, "other_seed")
+        return next(r for r in rows if r.startswith("| 距离 未见 |") and r.endswith(("是 |", "否 |")))
+    assert never_row().endswith("| 是 |")
+    cell = result["seeds"]["0"]["shares"]["other_seed"]["reference"]["center"][0]
+    assert cell["ci"][0] > 0 and cell["diff"] > 0
+    cell["diff"] = -cell["diff"]
+    assert never not in dif.share_verdict(result["seeds"])["groups"]
+    assert never_row().endswith("| 否 |")
 
 
 # ---------------------------------------------------------------- synthetic files end to end

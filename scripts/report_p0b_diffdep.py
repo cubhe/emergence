@@ -16,6 +16,12 @@ DIST = {"never": "未见", "near": "近（1–32）", "far": "远（≥33）"}
 FREQ = {"0-10": "[0,10)", "10-100": "[10,100)", "100-1000": "[100,1000)", "1000+": "≥1000"}
 SAME = ("version", "steps", "branches", "grown_step", "kinds", "contrasts", "settings", "script_sha256",
         "plan_sha256", "git_head", "dependency_sha256", "gains")
+# PLAN 2h (first_target, zero_tol, bootstrap: 5,000 Exp(1) replicates, default_rng(0), 95% intervals; probe; growth
+# check on all pairs) and the implementation constants that p0b_diffdep.py records with them (2e tolerance, batch
+# and head chunk of p0b_gain_scores.score, resampling and direction seeds)
+SETTINGS = dict(first_target=128, zero_tol=1e-6, repro_tol=1e-4, batch=32, head_rows=2048, resample_seed=0,
+                direction_seed=1, bootstrap_reps=5000, bootstrap_seed=0, alpha=0.05, probe="probe_fineweb_edu_10M",
+                grown_pairs="all")
 
 
 def require(condition, message):
@@ -63,6 +69,7 @@ def check_summary(s, n_total, name):
 
 def validate(r):
     require(r["complete"] is True and r["status"] == "complete", f"run not complete: {r['status']}")
+    require(r["settings"] == SETTINGS, f"settings {r['settings']} differ from the registered {SETTINGS}")
     tol = r["settings"]["zero_tol"]
     for seed in r["seeds"]:
         for branch in r["branches"]:
@@ -102,7 +109,8 @@ def merge(results):
     for k in ("grown", "results", "sources"):
         out[k] = {s: r[k][s] for r in results for s in r["seeds"]}
     out["runs"] = [dict(device=r["device"], elapsed_seconds=r["elapsed_seconds"],
-                        max_memory_bytes=r["max_memory_bytes"], seeds=r["seeds"]) for r in results]
+                        max_memory_bytes=r["max_memory_bytes"], seeds=r["seeds"], git_status=r["git_status"])
+                   for r in results]
     return out
 
 
@@ -223,6 +231,36 @@ def group_tables(r, step):
     return out
 
 
+def git_status_line(r):
+    """The uncommitted changes recorded at run time (result.json git_status), once if all runs agree."""
+    def files(status):
+        return "、".join(f"`{s}`" for s in status) if status else "无"
+    statuses = [x["git_status"] for x in r["runs"]]
+    if all(s == statuses[0] for s in statuses):
+        text = files(statuses[0])
+    else:
+        text = "；".join(f"种子 {', '.join(x['seeds'])}：{files(x['git_status'])}" for x in r["runs"])
+    return f"运行时工作区的未提交改动（结果 JSON 的 git_status，`git status --porcelain`）：{text}。"
+
+
+def layer_group_tables(r, step):
+    """Groups of the single-layer interventions: group mean and share of each condition, per layer."""
+    out = []
+    for field, labels, name in (("distances", DIST, "重复距离"), ("frequencies", FREQ, "训练频率（每百万）")):
+        rows = []
+        for seed, branch, b in blocks(r, step):
+            for s in layer_sets(len(b["n_effective"]))[:-1]:
+                for g, label in enumerate(labels.values()):
+                    cond = [b["conditions"][f"{k}_{s}"]["damage"][field][g] for k in r["kinds"]]
+                    rows.append([seed, BRANCH[branch], set_label(s), label, pct(cond[0]["share"]),
+                                 *(f"{est(x)} / {pct(x['damage_share'])}" for x in cond)])
+        out += [f"## 第 {step:,} 步：按{name}分组（单层干预）", "",
+                "只在所列一层做干预，下游各层在同一前向中重算。每格为组内平均 ΔL [文档自助 95% 区间] / 该组在该条件总损伤中的份额"
+                "（组内 ΔL 之和除以全部 ΔL 之和）。分组与上表相同。", ""]
+        out += table(["种子", "分支", "干预层", name, "位置占比", *(KIND[k] for k in r["kinds"])], rows)
+    return out
+
+
 def render(r, sources):
     s = r["settings"]
     src = "、".join(f"`{p}`" for p in sources)
@@ -230,6 +268,7 @@ def render(r, sources):
              f"由 scripts/report_p0b_diffdep.py 从 {src} 生成；"
              f"计算脚本 sha256 `{r['script_sha256']}`，运行时 PLAN sha256 `{r['plan_sha256']}`，"
              f"git HEAD `{r['git_head']}`。方法见 [PLAN](../PLAN.md) 2h。", "",
+             git_status_line(r), "",
              "## 做法", "",
              "- 模型为 A（center）与 R（center_rep），文档为 2e 的同一批前缀；前向为 fp32、禁 TF32、无 autocast，与 2e 打分口径相同。",
              "- 只作用于该步该分支的有效副本对（2c 的分化统计），萎缩对不动。干预写成 FFN 内的减法形式，保留下投影偏置；"
@@ -245,7 +284,7 @@ def render(r, sources):
     for step in sorted(r["steps"], reverse=True):
         lines += damage_table(r, step) + rms_table(r, step)
         if step == max(r["steps"]):
-            lines += group_tables(r, step)
+            lines += group_tables(r, step) + layer_group_tables(r, step)
     runs = []
     for x in r["runs"]:
         text = f"种子 {', '.join(x['seeds'])}：{x['device']}，用时 {x['elapsed_seconds'] / 60:.1f} 分钟"

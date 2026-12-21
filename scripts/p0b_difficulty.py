@@ -364,13 +364,14 @@ def main_verdict(seeds):
 
 def share_verdict(seeds):
     """PLAN 2f description 2: some marginal group must have Bonferroni intervals that exclude 0
-    with the same sign in both seeds and for both A and R."""
+    with the same sign in both seeds and for both A and R, and point estimates of that sign (N2)."""
     rows = [seeds[s]["shares"]["other_seed"]["reference"][p] for s in SEEDS for p in SHARE_TESTS]
     groups = []
     for g in range(N_GROUPS):
-        cis = [r[g]["ci"] for r in rows]
-        if all(ci is not None for ci in cis):
-            for sign, ok in ((1, all(ci[0] > 0 for ci in cis)), (-1, all(ci[1] < 0 for ci in cis))):
+        cells = [r[g] for r in rows]
+        if all(c["ci"] is not None for c in cells):
+            for sign, ok in ((1, all(c["diff"] > 0 and c["ci"][0] > 0 for c in cells)),
+                             (-1, all(c["diff"] < 0 and c["ci"][1] < 0 for c in cells))):
                 if ok:
                     groups.append(dict(margin=rows[0][g]["margin"], label=rows[0][g]["label"], sign=sign))
     key = "different" if groups else "compatible"

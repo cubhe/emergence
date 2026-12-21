@@ -1,5 +1,6 @@
 """scripts/analyze_p0b.py: drift_partial's denominator floor, the seed rule's "不可评" status, the confound
-check's parent-frequency and parent-output-norm controls, and the output directory / provenance."""
+check's parent-frequency and parent-output-norm controls (for D and, T2, for U), and the output directory /
+provenance."""
 import hashlib
 import json
 import sys
@@ -77,6 +78,7 @@ OLD_CONFOUND_KEYS = ["spearman_D_layer_median", "spearman_D_given_B_layer_median
                      "spearman_U_layer_median", "spearman_U_given_B_layer_median", "n", "n_atrophied",
                      "atrophy_enrichment_layer_median"]
 NEW_CONFOUND_KEYS = ["spearman_D_given_freq_parent_layer_median", "spearman_D_given_vnorm_parent_layer_median"]
+U_CONFOUND_KEYS = ["spearman_U_given_freq_parent_layer_median", "spearman_U_given_vnorm_parent_layer_median"]
 
 
 def _confound_inputs(n_layers=3, n=400, seed=0):
@@ -102,7 +104,7 @@ def test_confound_parent_controls():
         zc, zr = z[case]
         without, res = ap.confound(zc, zr, *ds), ap.confound(zc, zr, *ds, zg)
         # appended after the existing fields; those do not depend on the new inputs
-        assert list(res) == OLD_CONFOUND_KEYS + NEW_CONFOUND_KEYS
+        assert list(res) == OLD_CONFOUND_KEYS + NEW_CONFOUND_KEYS + U_CONFOUND_KEYS
         assert {k: res[k] for k in OLD_CONFOUND_KEYS} == {k: without[k] for k in OLD_CONFOUND_KEYS}
         assert without["spearman_D_given_vnorm_parent_layer_median"] is None
         assert without["spearman_D_given_freq_parent_layer_median"] == res["spearman_D_given_freq_parent_layer_median"]
@@ -121,6 +123,35 @@ def test_confound_parent_controls():
             np.median([spearmanr(zc["D"][l], zr["D"][l]).statistic for l in range(f.shape[0])]))
 
 
+def test_confound_U_parent_controls():
+    """T2: the cross-branch Spearman of U = 1 - partial correlation with the parent frequency or output norm
+    regressed out. With rho_1 = rho_2 = 0 the partial correlation is c_12, so U = 1 - c_12; U in both branches
+    shares only a parent property. The D fields do not depend on the U inputs."""
+    z, (dc, dr, db), zg, f, g = _confound_inputs(seed=2)
+    zc, zr = z["f"]
+    rng = np.random.default_rng(3)
+    zero = np.zeros_like(f)
+    before = ap.confound(zc, zr, dc, dr, db, zg)
+    for case, prop in (("f", f), ("g", g)):
+        def drift():
+            return {"rho_1": zero, "rho_2": zero, "c_12": 0.5 - prop - 0.03 * rng.standard_normal(f.shape),
+                    "freq_parent": f}
+        dcu, dru = drift(), drift()
+        res = ap.confound(zc, zr, dcu, dru, db, zg)
+        assert list(res) == OLD_CONFOUND_KEYS + NEW_CONFOUND_KEYS + U_CONFOUND_KEYS
+        for k in ("n", "spearman_D_layer_median", "spearman_D_given_B_layer_median", "spearman_Dc_vs_B_layer_median",
+                  *NEW_CONFOUND_KEYS):
+            assert res[k] == before[k]
+        uc, ur = (1 - ap.drift_partial(d["rho_1"], d["rho_2"], d["c_12"]) for d in (dcu, dru))
+        np.testing.assert_allclose(uc, 1 - dcu["c_12"], atol=1e-12)
+        for key, ctrl in (("freq_parent", f), ("vnorm_parent", zg["vnorm_a"] + zg["vnorm_b"])):
+            want = np.median([ap.partial_spearman(uc[l], ur[l], ctrl[l]) for l in range(f.shape[0])])
+            assert res[f"spearman_U_given_{key}_layer_median"] == pytest.approx(want, abs=1e-12)
+        controlled = res[U_CONFOUND_KEYS[0] if case == "f" else U_CONFOUND_KEYS[1]]
+        assert res["spearman_U_layer_median"] > 0.7 and abs(controlled) < 0.15
+        assert ap.confound(zc, zr, dcu, dru, db)["spearman_U_given_vnorm_parent_layer_median"] is None
+
+
 def test_confound_property_with_nan_uses_finite_pairs():
     z, (dc, dr, db), zg, f, _ = _confound_inputs(n_layers=2, n=50, seed=1)
     zc, zr = z["f"]
@@ -129,6 +160,9 @@ def test_confound_property_with_nan_uses_finite_pairs():
     ok = np.arange(50) >= 5
     want = np.median([ap.partial_spearman(zc["D"][l][ok], zr["D"][l][ok], f[l][ok]) for l in range(2)])
     assert res["spearman_D_given_freq_parent_layer_median"] == pytest.approx(want, abs=1e-12)
+    uc, ur = (1 - ap.drift_partial(d["rho_1"], d["rho_2"], d["c_12"]) for d in (dc, dr))
+    want = np.median([ap.partial_spearman(uc[l][ok], ur[l][ok], f[l][ok]) for l in range(2)])
+    assert res["spearman_U_given_freq_parent_layer_median"] == pytest.approx(want, abs=1e-12)
     assert res["n"] == 100                                      # the pair set of the existing fields is unchanged
 
 
@@ -156,9 +190,18 @@ def test_main_out_dir_provenance_and_new_columns(tmp_path, monkeypatch):
     assert pv["git_head"] is None or len(pv["git_head"]) == 40
     assert list(rep)[-1] == "provenance"
     c = rep["seeds"]["seed0"]["confound"][probe][str(ap.FINAL)]
-    assert list(c)[-2:] == NEW_CONFOUND_KEYS and all(c[k] is not None for k in NEW_CONFOUND_KEYS)
+    assert list(c)[-4:] == NEW_CONFOUND_KEYS + U_CONFOUND_KEYS
+    assert all(c[k] is not None for k in NEW_CONFOUND_KEYS + U_CONFOUND_KEYS)
     md = (out / "p0b_report.md").read_text()
     assert "控制母体激活频率后" in md and "控制母体输出范数后" in md and pv["script_sha256"] in md
     assert md == ap.render(rep)
+    assert "解耦度 U 的母体属性控制" in md and f"{c['spearman_U_given_vnorm_parent_layer_median']:.3f} |" in md
+    # a report JSON written before the U controls renders as before (no U table)
+    old = json.loads(json.dumps(rep))
+    for k in U_CONFOUND_KEYS:
+        del old["seeds"]["seed0"]["confound"][probe][str(ap.FINAL)][k]
+    assert "解耦度 U 的母体属性控制" not in ap.render(old)
+    rest = iter(md.split("\n"))
+    assert all(line in rest for line in ap.render(old).split("\n"))     # the U table only adds lines
     with pytest.raises(SystemExit):
         ap.main()                                               # refuses an existing output directory
