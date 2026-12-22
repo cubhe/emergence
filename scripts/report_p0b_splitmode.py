@@ -66,6 +66,18 @@ def main():
             L.append(f"| {s} | {l} | {info['converged_share']:.4f} | {info['resid_rel_max']:.2e} | {dsc['neg_share'][l]:.4f} | "
                      f"{dsc['liu_neg_share'][l]:.4f} | {dsc['lambda_min_quantiles'][l][1]:.3e} | {f(dsc['pred_bias_energy_median'][l])} |")
     L.append("")
+    L.append("## 线性化时间尺度（描述）\n")
+    L.append("e 折步数 = 1 / (η |λ_min(A)| 的层内中位数)，η 为分裂时的峰值学习率（恒定段）；相对间隙 = (λ₂ − λ₁) / |λ₁| 的中位数。\n")
+    L.append("| 种子 | 层 | η | λ_min(A) 中位数 | e 折步数 | 相对间隙 | λ_min(S) 中位数 |")
+    L.append("| --- | --- | --- | --- | --- | --- | --- |")
+    for s in seeds:
+        sr = r["seeds"][s]
+        lr = json.loads((Path(sr["modes"]) / "result.json").read_text())["optim_cfg"]["lr"]
+        for l in range(len(sr["layers"])):
+            lam = sr["describe"]["lambda_min_quantiles"][l][1]
+            L.append(f"| {s} | {l} | {lr:g} | {lam:.2f} | {1 / (lr * abs(lam)):.1f} | "
+                     f"{f(sr['describe']['eigengap_rel_median'][l])} | {sr['describe']['liu_lambda_min_quantiles'][l][1]:.2e} |")
+    L.append("")
     for step in STEPS:
         L.append(f"## 第 {int(step):,} 步\n")
         L.append("| 种子 | 分支 | 对数 | " + " | ".join(LABEL[k] for k in MAIN) + " |")
