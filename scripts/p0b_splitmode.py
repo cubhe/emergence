@@ -109,6 +109,52 @@ def lanczos_np(res: dict) -> dict:
     return {k: (v.detach().cpu().numpy() if torch.is_tensor(v) else v) for k, v in res.items()}
 
 
+def layer_modes(model, tok, layer: int, states: dict, oc: dict, eps0: dict, n_half_docs: int, per_doc: int,
+                device) -> tuple:
+    """All GPU work of one layer; returns (info, numpy arrays). Kept in a function so that the layer's
+    LayerData (about 21 GB for 2,048 documents) and every view of it are released on return."""
+    pre = f"blocks.{layer}.ffn."
+    step = int(states[pre + "up_w.0"]["step"])
+    k_l, k_e, lam_l, lam_e = (t.to(device) for t in sm.adam_preconditioner(
+        states[pre + "up_w.0"]["exp_avg_sq"].float(), states[pre + "up_b.0"]["exp_avg_sq"].float(),
+        states[pre + "down_w.0"]["exp_avg_sq"].float(), step, oc["beta2"], oc["eps"], oc["weight_decay"]))
+    data, loss_sum = sm.collect_layer(model, tok, layer, BATCH)
+    n, dl = data.D1.shape[1], data.X.shape[1]
+    dim = dl + k_e.shape[1]
+    rows = n_half_docs * per_doc
+    info = dict(layer=layer, adam_step=step, mean_loss=loss_sum / (len(tok) * per_doc))
+    full = lanczos_np(sm.lanczos(sm.adam_operator(data, k_l, k_e, lam_l, lam_e, CHUNK), n, dim, LANCZOS_K,
+                                 device, seed=LANCZOS_SEED, n_low=N_LOW))
+    half_vec, half_low = [], []
+    for sl in (slice(0, rows), slice(rows, None)):   # G carries the full-sample scale: rescale to the half's mean
+        h = data.rows(sl)
+        r = lanczos_np(sm.lanczos(sm.adam_operator(h, k_l, k_e, lam_l, lam_e, CHUNK, h_scale=len(data.X) / len(h.X)),
+                                  n, dim, LANCZOS_K, device, seed=LANCZOS_SEED, n_low=1))
+        half_vec.append(r["vec_low"][0])
+        half_low.append(r["low"][:, 0])
+    liu = lanczos_np(sm.lanczos(lambda y: sm.s_mv(data, y, CHUNK), n, dl, LANCZOS_K, device,
+                                seed=LANCZOS_SEED, n_low=1))
+    resp = {}
+    for br in BRANCHES:
+        e0 = torch.as_tensor(eps0[br][layer], device=device)
+        resp[br] = (-2.0 * (k_l ** 2) * sm.j_t_mv(data, e0, CHUNK)).cpu().numpy()
+    rel, liu_rel = rel_resid(full), rel_resid(liu)
+    info.update(resid_rel_max=float(rel.max()), converged_share=float((rel <= RESID_TOL).mean()),
+                liu_converged_share=float((liu_rel <= RESID_TOL).mean()),
+                neg_share=float((full["low"][:, 0] < 0).mean()),
+                liu_neg_share=float((liu["low"][:, 0] < 0).mean()))
+    vals = dict(A_low=full["low"], A_high=full["high"], A_resid_rel=rel, A_vec=full["vec_low"],
+                A_half_vec=np.stack(half_vec), A_half_low=np.stack(half_low),
+                S_low=liu["low"][:, 0], S_high=liu["high"], S_vec=liu["vec_low"][0],
+                S_resid_rel=liu_rel, k_l=k_l.cpu().numpy(), k_e=k_e.cpu().numpy(),
+                resp_center=resp["center"], resp_center_rep=resp["center_rep"])
+    out = {}
+    for key, val in vals.items():
+        val = np.asarray(val)
+        out[key] = val.astype(np.float32 if (val.dtype != np.float64 or key.endswith("vec")) else np.float64)
+    return info, out
+
+
 def run_modes(root: Path, gains: Path, out: Path, seed: int, device, docs: int | None = None) -> dict:
     start = time.monotonic()
     if pd.os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
@@ -144,47 +190,10 @@ def run_modes(root: Path, gains: Path, out: Path, seed: int, device, docs: int |
     arrays = {}
     for layer in range(len(model.blocks)):
         t0 = time.monotonic()
-        pre = f"blocks.{layer}.ffn."
-        step = int(states[pre + "up_w.0"]["step"])
-        k_l, k_e, lam_l, lam_e = (t.to(device) for t in sm.adam_preconditioner(
-            states[pre + "up_w.0"]["exp_avg_sq"].float(), states[pre + "up_b.0"]["exp_avg_sq"].float(),
-            states[pre + "down_w.0"]["exp_avg_sq"].float(), step, oc["beta2"], oc["eps"], oc["weight_decay"]))
-        data, loss_sum = sm.collect_layer(model, tok, layer, BATCH)
-        n, dl = data.D1.shape[1], data.X.shape[1]
-        dim = dl + k_e.shape[1]
-        rows = n_half_docs * per_doc
-        halves = (data.rows(slice(0, rows)), data.rows(slice(rows, None)))
-        info = dict(layer=layer, adam_step=step, mean_loss=loss_sum / (len(tok) * per_doc))
-        full = lanczos_np(sm.lanczos(sm.adam_operator(data, k_l, k_e, lam_l, lam_e, CHUNK), n, dim, LANCZOS_K,
-                                     device, seed=LANCZOS_SEED, n_low=N_LOW))
-        half_vec, half_low = [], []
-        for h in halves:   # G carries the full-sample scale: rescale the Hessian to the half's mean
-            r = lanczos_np(sm.lanczos(sm.adam_operator(h, k_l, k_e, lam_l, lam_e, CHUNK,
-                                                       h_scale=len(data.X) / len(h.X)), n, dim, LANCZOS_K,
-                                      device, seed=LANCZOS_SEED, n_low=1))
-            half_vec.append(r["vec_low"][0])
-            half_low.append(r["low"][:, 0])
-        liu = lanczos_np(sm.lanczos(lambda y: sm.s_mv(data, y, CHUNK), n, dl, LANCZOS_K, device,
-                                    seed=LANCZOS_SEED, n_low=1))
-        resp = {}
-        for br in BRANCHES:
-            e0 = torch.as_tensor(eps0[br][layer], device=device)
-            resp[br] = (-2.0 * (k_l ** 2) * sm.j_t_mv(data, e0, CHUNK)).cpu().numpy()
-        rel = rel_resid(full)
-        liu_rel = rel_resid(liu)
-        info.update(resid_rel_max=float(rel.max()), converged_share=float((rel <= RESID_TOL).mean()),
-                    liu_converged_share=float((liu_rel <= RESID_TOL).mean()),
-                    neg_share=float((full["low"][:, 0] < 0).mean()),
-                    liu_neg_share=float((liu["low"][:, 0] < 0).mean()))
+        info, vals = layer_modes(model, tok, layer, states, oc, eps0, n_half_docs, per_doc, device)
         res["layers"].append(info)
-        for key, val in dict(A_low=full["low"], A_high=full["high"], A_resid_rel=rel, A_vec=full["vec_low"],
-                             A_half_vec=np.stack(half_vec), A_half_low=np.stack(half_low),
-                             S_low=liu["low"][:, 0], S_high=liu["high"], S_vec=liu["vec_low"][0],
-                             S_resid_rel=liu_rel, k_l=k_l.cpu().numpy(), k_e=k_e.cpu().numpy(),
-                             resp_center=resp["center"], resp_center_rep=resp["center_rep"]).items():
-            arrays.setdefault(key, []).append(np.asarray(val, dtype=np.float32 if np.asarray(val).dtype != np.float64
-                                                         or key.endswith("vec") else np.float64))
-        del data, halves
+        for key, val in vals.items():
+            arrays.setdefault(key, []).append(val)
         if device.type == "cuda":
             torch.cuda.empty_cache()
         res["seconds"][str(layer)] = round(time.monotonic() - t0, 1)
