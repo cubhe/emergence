@@ -107,13 +107,14 @@ def main():
                          f"{', '.join(f(x) for x in c['S_m_y']['layers'])} | {f(d['linear_response_own_median'])} | "
                          f"{f(d['linear_response_other_median'])} |")
         L.append("")
-        L.append("| 种子 | 层 | 两半 \\|cos(m_w)\\| | 两半 \\|cos(m_v)\\| | 两半 S_m | Spearman(λ_min(A), D_i)，A / R |")
-        L.append("| --- | --- | --- | --- | --- | --- |")
+        L.append("| 种子 | 层 | 两半 \\|cos(m_w)\\| | 两半 \\|cos(m_v)\\| | 两半 S_m | Spearman(λ_min(A), D_i)，A / R | Spearman(归一化 λ_min(S), D_i)，A / R |")
+        L.append("| --- | --- | --- | --- | --- | --- | --- |")
         for s in seeds:
             st = r["seeds"][s]["steps"][step]
             for l, h in enumerate(st["half_reliability"]):
                 sp = " / ".join(f(st["describe"][br]["spearman_lambda_D"][l], 3) for br in BRANCHES)
-                L.append(f"| {s} | {l} | {f(h['abs_cos_m_w'])} | {f(h['abs_cos_m_v'])} | {f(h['S_m'])} | {sp} |")
+                sl = " / ".join(f(st["describe"][br]["spearman_liu_norm_D"][l], 3) for br in BRANCHES)
+                L.append(f"| {s} | {l} | {f(h['abs_cos_m_w'])} | {f(h['abs_cos_m_v'])} | {f(h['S_m'])} | {sp} | {sl} |")
         L.append("")
     a.out.write_text("\n".join(L) + "\n")
 
