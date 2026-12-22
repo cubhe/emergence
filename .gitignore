@@ -7,3 +7,4 @@ docs/.notion_cache.json
 docs/.notion_files.tsv
 *.pdf
 .DS_Store
+.ipynb_checkpoints/
